@@ -1,0 +1,24 @@
+# 万物搜索 · 普通版
+
+版本 `1.0`。独立的 Windows 文件名索引与搜索应用。
+
+本版保留常驻索引。关闭窗口可按设置隐藏到托盘，恢复窗口后继续搜索。
+
+从 GitHub Releases 下载对应版别的 Windows x64 便携包。解压后按随包使用说明操作。
+
+## 构建与测试
+
+需要 PowerShell 7、Rust 1.95 或更高版本、MSVC x64 工具和含 `rc.exe` 的 Windows SDK。在 PowerShell 7 中从仓库根目录运行下列命令。Cargo 包版本为 `1.0.0`，依赖由 `Cargo.lock` 锁定。
+
+```powershell
+.\scripts\build.ps1 -Task test
+.\scripts\build.ps1 -Task build
+```
+
+如 SDK 或 Visual Studio 未自动定位，给脚本传 `-SdkLibraryRoot` 或 `-VisualStudioRoot`。生成的程序位于 `.build/release/WanWuSearch.exe`。
+
+## 许可
+
+自有源码按 MIT 授权。拼音数据许可见 `assets/pinyin-data-license.txt`，依赖使用各自许可证。发布包附第三方许可。
+
+原版 Everything 的比较数据永久封存。发布源码中的标记保留该边界。
