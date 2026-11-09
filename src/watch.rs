@@ -338,7 +338,10 @@ pub fn start_typed(
             .context("目录通知线程未及时完成订阅")?
         {
             Ok(()) => {}
-            Err(error) => bail!("目录变化订阅失败（Windows 错误 {error}）"),
+            Err(error) => {
+                return Err(std::io::Error::from_raw_os_error(error as i32))
+                    .context("目录变化订阅失败");
+            }
         }
     }
     drop(tx);

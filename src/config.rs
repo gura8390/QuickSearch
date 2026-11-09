@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub match_path: bool,
     pub regex: bool,
     pub chinese_phonetic: bool,
+    pub background_release_seconds: u64,
+    pub tray_release_seconds: u64,
 }
 
 impl Default for AppConfig {
@@ -30,6 +32,8 @@ impl Default for AppConfig {
             match_path: false,
             regex: false,
             chinese_phonetic: true,
+            background_release_seconds: 30,
+            tray_release_seconds: 5,
         }
     }
 }
@@ -38,7 +42,7 @@ pub fn default_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("WanWuSearch")
+        .join("WanWuSearchPreview")
 }
 
 pub fn default_roots() -> Vec<PathBuf> {
@@ -78,6 +82,11 @@ impl AppConfig {
         }
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
+        if !(1..=3600).contains(&self.background_release_seconds)
+            || !(1..=3600).contains(&self.tray_release_seconds)
+        {
+            bail!("后台与托盘释放等待时间必须在 1 至 3600 秒之间");
+        }
         if self.roots.is_empty() {
             bail!("至少需要选择一个索引目录");
         }
@@ -137,7 +146,7 @@ pub fn autostart_enabled() -> bool {
         use windows_sys::Win32::System::Registry::*;
         let mut bytes = 0;
         let key = wide(RUN_KEY);
-        let name = wide("万物搜索");
+        let name = wide("万物搜索预览版");
         if RegGetValueW(
             HKEY_CURRENT_USER,
             key.as_ptr(),
@@ -193,7 +202,7 @@ pub fn write_autostart(enabled: bool) -> Result<()> {
         if status != 0 {
             bail!("无法打开登录启动设置（Windows 错误 {status}）");
         }
-        let name = wide("万物搜索");
+        let name = wide("万物搜索预览版");
         let status = if enabled {
             let executable = std::env::current_exe().context("无法取得程序路径")?;
             let value = wide(&format!("\"{}\" --tray", executable.display()));

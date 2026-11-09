@@ -4,6 +4,7 @@ mod bench_server;
 mod header_accessibility;
 mod index_diagnostics;
 mod presentation;
+mod supervisor;
 mod ui;
 use anyhow::{Context, Result};
 use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
@@ -11,7 +12,7 @@ use wanwu_search::{config, engine, query, watch};
 
 fn main() {
     if let Err(error) = dispatch() {
-        let message = format!("万物搜索 · 普通版运行失败：{error:#}");
+        let message = format!("万物搜索运行失败：{error:#}");
         if let Some(path) = std::env::args_os()
             .skip(1)
             .collect::<Vec<_>>()
@@ -31,13 +32,14 @@ fn main() {
                     | "--serve-benchmark"
                     | "--query"
                     | "--metadata-broker"
+                    | "--preview-worker"
             )
         }) {
             #[cfg(windows)]
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
                 let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-                let title: Vec<u16> = "万物搜索 · 普通版".encode_utf16().chain(Some(0)).collect();
+                let title: Vec<u16> = supervisor::PRODUCT.encode_utf16().chain(Some(0)).collect();
                 MessageBoxW(
                     std::ptr::null_mut(),
                     message.as_ptr(),
@@ -231,5 +233,10 @@ fn dispatch() -> Result<()> {
         )?;
         return Ok(());
     }
-    ui::run(data_dir)
+    if args.iter().any(|arg| arg == "--preview-worker") {
+        supervisor::validate_worker_owner(&data_dir)?;
+        ui::run(data_dir)
+    } else {
+        supervisor::run(data_dir)
+    }
 }

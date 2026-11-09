@@ -34,8 +34,9 @@ use windows_sys::Win32::{
     },
 };
 
-const PRODUCT: &str = "万物搜索 · 普通版";
+const PRODUCT: &str = crate::supervisor::PRODUCT;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 // The portable package omits the proprietary font. Look for the user-supplied
 // private resource and installed fonts before explicitly selecting the fallback.
 pub(crate) fn preferred_font_face() -> &'static str {
@@ -138,6 +139,8 @@ const SAVE: u16 = 2008;
 const CANCEL: u16 = 2009;
 const SETTING_STATUS: u16 = 2010;
 const PHONETIC: u16 = 2011;
+const BACKGROUND_SECONDS: u16 = 2012;
+const TRAY_SECONDS: u16 = 2013;
 const LIMIT: usize = usize::MAX;
 static TRACE_FILE: OnceLock<PathBuf> = OnceLock::new();
 static TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -174,7 +177,6 @@ unsafe fn check(hwnd: HWND, value: bool) {
 
 enum UiEvent {
     Progress(ScanProgress),
-    Cached,
     Indexed(Result<(), String>, f64),
     Changed(Result<(), String>),
     WatchFailed(String),
@@ -226,19 +228,24 @@ struct App {
     cancel: Arc<AtomicBool>,
     indexing: bool,
     had_index: bool,
-    tray: NOTIFYICONDATAW,
     tray_ok: bool,
     taskbar_created: u32,
-    font_face: &'static str,
     font: HFONT,
     title_font: HFONT,
+    font_face: &'static str,
     brush: HBRUSH,
     edit_brush: HBRUSH,
     dpi: u32,
-    icon: HICON,
     status: String,
     exiting: bool,
     watcher: Option<crate::watch::Watcher>,
+    remote_watcher: Option<wanwu_search::resume::RemoteWatcher>,
+    resume_client: wanwu_search::resume::ResumeClient,
+    resume_top_row: Option<usize>,
+    hibernating: bool,
+    index_ready: bool,
+    full_rebuild_done: Arc<AtomicBool>,
+    selection_lost: bool,
     metadata_session: Option<wanwu_search::metadata_broker::Session>,
     scan_thread: Option<thread::JoinHandle<()>>,
     watch_error: Option<String>,
@@ -254,7 +261,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         path_key(&config_dir).hash(&mut hash);
         let identity = hash.finish();
-        let class = format!("{CLASS}.{identity:016x}");
+        let class = format!("{CLASS}.Preview.Worker.{identity:016x}");
         let command = if std::env::args().any(|v| v == "--quit") {
             3
         } else if std::env::args().any(|v| v == "--settings") {
@@ -267,13 +274,13 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         let mutex = windows_sys::Win32::System::Threading::CreateMutexW(
             null(),
             0,
-            wide(&format!("Local\\WanWuSearch.{identity:016x}")).as_ptr(),
+            wide(&format!(
+                "Local\\WanWuSearch.Preview.Worker.{identity:016x}"
+            ))
+            .as_ptr(),
         );
         if mutex.is_null() {
-            return Err(anyhow!(
-                "无法创建万物搜索 · 普通版实例锁：{}",
-                GetLastError()
-            ));
+            return Err(anyhow!("无法创建万物搜索实例锁：{}", GetLastError()));
         }
         let already = GetLastError() == ERROR_ALREADY_EXISTS;
         let _instance = InstanceHandle(mutex);
@@ -286,12 +293,14 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 }
                 thread::sleep(std::time::Duration::from_millis(10));
             }
-            return Err(anyhow!("同一配置的万物搜索 · 普通版正在启动，请稍后重试。"));
+            return Err(anyhow!("同一配置的万物搜索正在启动，请稍后重试。"));
         }
         if command == 3 {
             return Ok(());
         }
-        let config = AppConfig::load(&config_dir).context("无法读取万物搜索 · 普通版设置")?;
+        let config = AppConfig::load(&config_dir).context("无法读取万物搜索设置")?;
+        let endpoint = crate::supervisor::worker_endpoint().context("缺少预览版唤醒进程")?;
+        let resume_client = wanwu_search::resume::ResumeClient::connect(endpoint, &config_dir)?;
         let _accessibility_apartment = header_accessibility::AccessibilityApartment::initialize()
             .context("无法启动列标题无障碍支持")?;
         if std::env::args().any(|arg| arg == "--verify-presentation") {
@@ -336,7 +345,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 ..zeroed()
             };
             if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(anyhow!("无法注册万物搜索 · 普通版窗口：{}", GetLastError()));
+                return Err(anyhow!("无法注册万物搜索窗口：{}", GetLastError()));
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -364,19 +373,24 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             cancel: Arc::new(AtomicBool::new(false)),
             indexing: false,
             had_index: false,
-            tray: zeroed(),
             tray_ok: false,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
-            font_face,
             font: null_mut(),
             title_font: null_mut(),
+            font_face,
             brush: CreateSolidBrush(PAPER),
             edit_brush: CreateSolidBrush(WHITE),
             dpi: 96,
-            icon,
             status: "正在准备文件索引…".into(),
             exiting: false,
             watcher: None,
+            remote_watcher: None,
+            resume_client,
+            resume_top_row: None,
+            hibernating: false,
+            index_ready: false,
+            full_rebuild_done: Arc::new(AtomicBool::new(false)),
+            selection_lost: false,
             metadata_session: None,
             scan_thread: None,
             watch_error: None,
@@ -409,7 +423,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             let message = state
                 .startup_error
                 .clone()
-                .unwrap_or_else(|| format!("无法创建万物搜索 · 普通版窗口：{code}"));
+                .unwrap_or_else(|| format!("无法创建万物搜索窗口：{code}"));
             DeleteObject(state.font);
             DeleteObject(state.title_font);
             DeleteObject(state.brush);
@@ -481,6 +495,9 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 PostMessageW(target as HWND, EVENT, 0, 0);
             }
         });
+        (*raw).borrow_mut().restore_session();
+        crate::supervisor::notify_host(crate::supervisor::REGISTER, hwnd as isize);
+        SetTimer(hwnd, 32, 1000, None);
         (*raw).borrow_mut().start_index(true);
         let show = {
             let state = (*raw).borrow();
@@ -489,7 +506,16 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 || !state.tray_ok
         };
         if show {
-            ShowWindow(hwnd, SW_SHOWNORMAL);
+            let maximized = crate::supervisor::read_session(&(*raw).borrow().config_dir)
+                .is_some_and(|session| session.maximized);
+            ShowWindow(
+                hwnd,
+                if maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
             UpdateWindow(hwnd);
             SetFocus(GetDlgItem(hwnd, QUERY as i32));
         }
@@ -598,6 +624,17 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         {
             let mut state = (*raw).borrow_mut();
             state.cancel.store(true, Ordering::Release);
+            let applied_seq = if let Some(remote) = state.remote_watcher.take() {
+                match remote.stop() {
+                    Ok(seq) => Some(seq),
+                    Err(e) => {
+                        failure = Some(e.context("无法确认文件变化处理边界"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             state.watcher.take();
             if let Some(worker) = state.scan_thread.take() {
                 let _ = worker.join();
@@ -618,6 +655,22 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 {
                     failure = Some(e.context("退出时无法保存索引诊断"));
                 }
+            }
+            if state.hibernating
+                && failure.is_none()
+                && state.index_ready
+                && state.watch_error.is_none()
+                && let Some(seq) = applied_seq
+                && let Err(e) = state.resume_client.commit_snapshot(
+                    seq,
+                    serde_json::to_value(
+                        crate::supervisor::read_session(&state.config_dir).unwrap_or_default(),
+                    )
+                    .unwrap_or_default(),
+                    state.full_rebuild_done.load(Ordering::Acquire),
+                )
+            {
+                failure = Some(e.context("无法确认可安全恢复的休眠快照"));
             }
             state.exiting = true;
         }
@@ -666,7 +719,7 @@ impl App {
             if !self.title_font.is_null() {
                 DeleteObject(self.title_font);
             }
-            let face = wide(self.font_face);
+            let font_face = wide(self.font_face);
             self.font = CreateFontW(
                 -(18 * self.dpi as i32 / 96),
                 0,
@@ -681,7 +734,7 @@ impl App {
                 CLIP_DEFAULT_PRECIS as u32,
                 CLEARTYPE_QUALITY as u32,
                 DEFAULT_PITCH as u32,
-                face.as_ptr(),
+                font_face.as_ptr(),
             );
             self.title_font = CreateFontW(
                 -(29 * self.dpi as i32 / 96),
@@ -697,7 +750,7 @@ impl App {
                 CLIP_DEFAULT_PRECIS as u32,
                 CLEARTYPE_QUALITY as u32,
                 DEFAULT_PITCH as u32,
-                face.as_ptr(),
+                font_face.as_ptr(),
             );
             EnumChildWindows(self.hwnd, Some(font_child), self.font as isize);
             SendMessageW(
@@ -715,20 +768,14 @@ impl App {
         unsafe {
             self.dpi = GetDpiForWindow(self.hwnd).max(96);
             self.fonts();
-            self.child(self.hwnd, "STATIC", "万物搜索", 0, 1100);
+            self.child(self.hwnd, "STATIC", PRODUCT, 0, 1100);
             SendMessageW(
                 GetDlgItem(self.hwnd, 1100),
                 WM_SETFONT,
                 self.title_font as usize,
                 1,
             );
-            self.child(
-                self.hwnd,
-                "STATIC",
-                "普通版 · 本地文件 · 独立 Rust 版本",
-                0,
-                1101,
-            );
+            self.child(self.hwnd, "STATIC", "预览版 · 后台分级休眠", 0, 1101);
             self.child(self.hwnd, "STATIC", "搜索文件或目录(&F)", 0, 1102);
             self.child(
                 self.hwnd,
@@ -1120,6 +1167,81 @@ impl App {
             set_text(GetDlgItem(self.hwnd, STATUS as i32), &self.status);
         }
     }
+    unsafe fn capture_session(&self) -> crate::supervisor::UiSession {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe {
+            let mut placement: WINDOWPLACEMENT = zeroed();
+            placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(self.hwnd, &mut placement);
+            let r = placement.rcNormalPosition;
+            crate::supervisor::UiSession {
+                query: text(GetDlgItem(self.hwnd, QUERY as i32)),
+                filter: SendMessageW(GetDlgItem(self.hwnd, FILTER as i32), CB_GETCURSEL, 0, 0)
+                    .clamp(0, 2) as usize,
+                sort: match self.sort {
+                    SortOrder::Name => 0,
+                    SortOrder::Path => 1,
+                    SortOrder::Size => 2,
+                    SortOrder::Modified => 3,
+                },
+                selected_path_utf16: self
+                    .selection
+                    .as_ref()
+                    .map(|s| s.path.as_os_str().encode_wide().collect()),
+                top_row: SendMessageW(GetDlgItem(self.hwnd, RESULTS as i32), LVM_GETTOPINDEX, 0, 0)
+                    .max(0) as usize,
+                rect: [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                maximized: IsZoomed(self.hwnd) != 0,
+                minimized: IsIconic(self.hwnd) != 0,
+                visible: IsWindowVisible(self.hwnd) != 0,
+            }
+        }
+    }
+    unsafe fn restore_session(&mut self) {
+        use std::os::windows::ffi::OsStringExt;
+        if let Some(session) = crate::supervisor::read_session(&self.config_dir) {
+            unsafe {
+                set_text(GetDlgItem(self.hwnd, QUERY as i32), &session.query);
+                SendMessageW(
+                    GetDlgItem(self.hwnd, FILTER as i32),
+                    CB_SETCURSEL,
+                    session.filter.min(2),
+                    0,
+                );
+                self.sort = match session.sort {
+                    1 => SortOrder::Path,
+                    2 => SortOrder::Size,
+                    3 => SortOrder::Modified,
+                    _ => SortOrder::Name,
+                };
+                let _ = self.update_sort_presentation(session.sort.min(3));
+                self.resume_top_row = Some(session.top_row);
+                self.selection = session.selected_path_utf16.map(|p| SelectionAnchor {
+                    entry_id: u32::MAX,
+                    revision: u64::MAX,
+                    path: PathBuf::from(std::ffi::OsString::from_wide(&p)),
+                });
+                if session.rect[2] > 300 && session.rect[3] > 200 {
+                    SetWindowPos(
+                        self.hwnd,
+                        null_mut(),
+                        session.rect[0],
+                        session.rect[1],
+                        session.rect[2],
+                        session.rect[3],
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if session.maximized {
+                    ShowWindow(self.hwnd, SW_SHOWMAXIMIZED);
+                }
+                // Native resize messages can reenter while this App borrow is
+                // held. Lay out explicitly against the actual restored client
+                // rectangle, including a restored maximized window.
+                self.layout();
+            }
+        }
+    }
     fn scan_options(&self) -> ScanOptions {
         let mut excluded = self.config.excluded.clone();
         excluded.push(self.config_dir.clone());
@@ -1136,12 +1258,18 @@ impl App {
             }
             return;
         }
+        if let Some(remote) = self.remote_watcher.take() {
+            let _ = remote.stop();
+        }
         self.watcher.take();
         if let Some(worker) = self.scan_thread.take() {
             let _ = worker.join();
         }
         self.metadata_session.take();
         self.indexing = true;
+        self.index_ready = false;
+        self.full_rebuild_done.store(false, Ordering::Release);
+        crate::supervisor::notify_host(crate::supervisor::WORKER_STATE, 2);
         self.cancel = Arc::new(AtomicBool::new(false));
         let directory_index_mode = std::env::args().any(|arg| arg == "--directory-index-mode");
         unsafe {
@@ -1172,6 +1300,8 @@ impl App {
         let shared = self.index.clone();
         let revision = self.index_revision.clone();
         let journal = self.change_journal.clone();
+        let resume_client = self.resume_client.clone();
+        let full_rebuild_done = self.full_rebuild_done.clone();
         self.scan_thread = Some(thread::spawn(move || {
             let post = |event| {
                 if tx.send(event).is_ok() {
@@ -1180,27 +1310,57 @@ impl App {
                     }
                 }
             };
-            if load
-                && path.exists()
-                && std::fs::read_to_string(&metadata).ok().as_deref() == Some(key.as_str())
-                && let Ok(index) = Index::load(&path)
-            {
-                if let Ok(mut current) = shared.write() {
-                    revision.fetch_add(1, Ordering::AcqRel);
-                    *current = index;
-                }
-                post(UiEvent::Cached);
-            }
             let started = Instant::now();
             let progress = |progress| post(UiEvent::Progress(progress));
-            let result = if directory_index_mode {
+            let tracing = TRACE_FILE.get().is_some();
+            let resumed = if load {
+                let handoff_clock = tracing.then(Instant::now);
+                let handoff =
+                    wanwu_search::resume::load_validated_handoff(&resume_client, &options);
+                if let Some(clock) = handoff_clock {
+                    let outcome = match &handoff {
+                        Ok(Some(_)) => "validated",
+                        Ok(None) => "unavailable",
+                        Err(_) => "rejected",
+                    };
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_index_handoff_load",
+                            serde_json::json!({"elapsed_ms":clock.elapsed().as_secs_f64()*1000.0,"outcome":outcome}),
+                        );
+                    }
+                }
+                match handoff {
+                    Ok(index) => index,
+                    Err(error) => {
+                        progress(ScanProgress {
+                            files: 0,
+                            folders: 0,
+                            errors: 0,
+                            current: format!("休眠快照未通过校验，正在重新建立索引：{error:#}"),
+                        });
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let from_full_build = resumed.is_none();
+            let result = if let Some(index) = resumed {
+                Ok(index)
+            } else if directory_index_mode {
                 engine::build(&options, &cancel, &progress)
             } else {
                 wanwu_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
             };
             let result = result
                 .and_then(|mut index| {
-                    let tracing = TRACE_FILE.get().is_some();
+                    let (initial_phase, tail_phase) = if from_full_build {
+                        ("before_save", "after_save")
+                    } else {
+                        ("before_publish", "publish_tail")
+                    };
                     let replay = |index: &mut Index,
                                   paths: &[crate::watch::Change],
                                   phase: &str|
@@ -1250,46 +1410,57 @@ impl App {
                             trace_note(
                                 target as HWND,
                                 "initial_journal_drained",
-                                serde_json::json!({"phase":"before_save","count":paths.as_ref().map_or(0,Vec::len),"collecting":collecting,"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
+                                serde_json::json!({"phase":initial_phase,"count":paths.as_ref().map_or(0,Vec::len),"collecting":collecting,"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
                             );
                         }
                     }
                     if let Some(paths) = paths {
-                        replay(&mut index, &paths, "before_save")?;
+                        replay(&mut index, &paths, initial_phase)?;
                     }
                     if cancel.load(Ordering::Acquire) {
                         return Err(anyhow!("索引建立已取消"));
                     }
-                    if tracing {
+                    if from_full_build {
+                        if tracing {
+                            unsafe {
+                                trace_note(
+                                    target as HWND,
+                                    "initial_index_save_begin",
+                                    serde_json::json!({"entries":index.entries().len(),"files":index.stats.files,"folders":index.stats.folders,"errors":index.stats.errors}),
+                                );
+                            }
+                        }
+                        let save_clock = tracing.then(Instant::now);
+                        let saved = (|| -> anyhow::Result<()> {
+                            let _ = std::fs::remove_file(&metadata);
+                            index.save(&path)?;
+                            std::fs::write(&metadata, &key)?;
+                            Ok(())
+                        })();
+                        if tracing {
+                            unsafe {
+                                trace_note(
+                                    target as HWND,
+                                    "initial_index_save_end",
+                                    serde_json::json!({"elapsed_ms":save_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":saved.is_ok()}),
+                                );
+                            }
+                        }
+                        saved?;
+                    } else if tracing {
                         unsafe {
                             trace_note(
                                 target as HWND,
-                                "initial_index_save_begin",
-                                serde_json::json!({"entries":index.entries().len(),"files":index.stats.files,"folders":index.stats.folders,"errors":index.stats.errors}),
+                                "initial_index_save_deferred",
+                                serde_json::json!({"reason":"validated_handoff","entries":index.entries().len()}),
                             );
                         }
                     }
-                    let save_clock = tracing.then(Instant::now);
-                    let saved = (|| -> anyhow::Result<()> {
-                        let _ = std::fs::remove_file(&metadata);
-                        index.save(&path)?;
-                        std::fs::write(&metadata, &key)?;
-                        Ok(())
-                    })();
-                    if tracing {
-                        unsafe {
-                            trace_note(
-                                target as HWND,
-                                "initial_index_save_end",
-                                serde_json::json!({"elapsed_ms":save_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":saved.is_ok()}),
-                            );
-                        }
-                    }
-                    saved?;
-                    // The DB contains the pre-save drain boundary. Changes
-                    // received during saving are applied in memory before
-                    // publication; like later live updates, they enter the
-                    // next persisted snapshot, not this completed save.
+                    // A validated handoff already has a durable snapshot. Its
+                    // receipt was consumed at Hello, so a crash before the next
+                    // save/commit requires a fresh build. In either branch,
+                    // drain late changes into memory before publishing; they
+                    // enter the next snapshot on normal exit or hibernation.
                     let mut replay_round = 0u64;
                     loop {
                         if cancel.load(Ordering::Acquire) {
@@ -1317,11 +1488,11 @@ impl App {
                                     trace_note(
                                         target as HWND,
                                         "initial_journal_drained",
-                                        serde_json::json!({"phase":"after_save","round":replay_round,"count":paths.len(),"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
+                                        serde_json::json!({"phase":tail_phase,"round":replay_round,"count":paths.len(),"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
                                     );
                                 }
                             }
-                            replay(&mut index, &paths, "after_save")?;
+                            replay(&mut index, &paths, tail_phase)?;
                             replay_round = replay_round.wrapping_add(1);
                             continue;
                         }
@@ -1356,6 +1527,9 @@ impl App {
                 && let Ok(mut changes) = journal.lock()
             {
                 *changes = None;
+            }
+            if result.is_ok() {
+                full_rebuild_done.store(from_full_build, Ordering::Release);
             }
             post(UiEvent::Indexed(result, started.elapsed().as_secs_f64()));
         }));
@@ -1527,10 +1701,14 @@ impl App {
                 }
             } else {
                 self.selection = None;
+                self.selection_lost = true;
             }
         }
     }
     unsafe fn start_watch(&mut self) {
+        if let Some(remote) = self.remote_watcher.take() {
+            let _ = remote.stop();
+        }
         self.watcher.take();
         self.watch_error = None;
         if !self.config.watch_changes {
@@ -1564,7 +1742,7 @@ impl App {
         let own_prefix = own_dir.clone() + "\\";
         let diagnostic_dir = self.config_dir.clone();
         let journal = self.change_journal.clone();
-        match crate::watch::start_typed(&self.config.roots, move |batch| {
+        match wanwu_search::resume::RemoteWatcher::start(self.resume_client.clone(), move |batch| {
             if !batch.errors.is_empty() {
                 let details = batch
                     .errors
@@ -1683,7 +1861,7 @@ impl App {
                 }
             }
         }) {
-            Ok(watcher) => self.watcher = Some(watcher),
+            Ok(watcher) => self.remote_watcher = Some(watcher),
             Err(e) => {
                 self.watch_error = Some(format!("无法监测文件变化：{e:#}"));
                 unsafe {
@@ -1701,25 +1879,13 @@ impl App {
                         p.files, p.folders, p.errors, p.current
                     ));
                 },
-                UiEvent::Cached => {
-                    self.pending_presentation = None;
-                    unsafe {
-                        KillTimer(self.hwnd, PRESENTATION_RETRY);
-                    }
-                    self.had_index = true;
-                    self.ids = Arc::new(Vec::new());
-                    unsafe {
-                        SendMessageW(
-                            GetDlgItem(self.hwnd, RESULTS as i32),
-                            LVM_SETITEMCOUNT,
-                            0,
-                            0,
-                        );
-                        self.queue_search();
-                    }
-                }
                 UiEvent::Indexed(result, seconds) => {
                     self.indexing = false;
+                    self.index_ready = result.is_ok();
+                    crate::supervisor::notify_host(
+                        crate::supervisor::WORKER_STATE,
+                        if self.index_ready { 1 } else { 0 },
+                    );
                     if !self.config.watch_changes {
                         self.metadata_session.take();
                     }
@@ -1755,10 +1921,12 @@ impl App {
                         self.schedule_refresh();
                     },
                     Err(e) => unsafe {
+                        self.index_ready = false;
                         self.notice(e);
                     },
                 },
                 UiEvent::WatchFailed(error) => {
+                    self.index_ready = false;
                     self.watch_error = Some(error.clone());
                     unsafe {
                         self.notice(error);
@@ -1795,6 +1963,31 @@ impl App {
                                 InvalidateRect(GetDlgItem(self.hwnd, RESULTS as i32), null(), 1);
                                 self.restore_selection();
                             }
+                            if let Some(top) = self.resume_top_row.take() {
+                                unsafe {
+                                    let list = GetDlgItem(self.hwnd, RESULTS as i32);
+                                    let top = top.min(self.ids.len().saturating_sub(1));
+                                    let mut item_rect: RECT = zeroed();
+                                    if !self.ids.is_empty()
+                                        && SendMessageW(
+                                            list,
+                                            LVM_GETITEMRECT,
+                                            0,
+                                            (&mut item_rect as *mut RECT) as isize,
+                                        ) != 0
+                                    {
+                                        let old = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0)
+                                            as usize;
+                                        SendMessageW(
+                                            list,
+                                            LVM_SCROLL,
+                                            0,
+                                            (top as isize - old as isize)
+                                                * (item_rect.bottom - item_rect.top) as isize,
+                                        );
+                                    }
+                                }
+                            }
                             let scanning = if self.indexing {
                                 " · 后台正在更新索引"
                             } else {
@@ -1816,14 +2009,21 @@ impl App {
                                 .as_ref()
                                 .map(|e| format!(" · {e}"))
                                 .unwrap_or_default();
+                            let selection_warning = if self.selection_lost {
+                                self.selection_lost = false;
+                                " · 上次选择的项目已删除、改名或不在当前结果中，已清除选择"
+                            } else {
+                                ""
+                            };
                             unsafe {
                                 self.notice(format!(
-                                    "找到 {} 项 · 搜索 {:.2} 毫秒 · {}{}{}",
+                                    "找到 {} 项 · 搜索 {:.2} 毫秒 · {}{}{}{}",
                                     result.total,
                                     result.elapsed_ms,
                                     index_status,
                                     scanning,
-                                    warning
+                                    warning,
+                                    selection_warning
                                 ));
                             }
                             self.presentation_ticket = self.presentation_ticket.wrapping_add(1);
@@ -1983,19 +2183,19 @@ impl App {
                     }
                 }
                 HELP => {
-                    let version = VERSION.strip_suffix(".0").unwrap_or(VERSION);
                     let method = if std::env::args().any(|arg| arg == "--directory-index-mode") {
                         "当前为目录索引测试模式，不请求管理员权限。"
                     } else {
                         "初建或重建通过管理员辅助进程读取 NTFS；窗口与文件操作按普通权限运行。不能访问或不支持的卷会记录回退。"
                     };
+                    let version = VERSION.strip_suffix(".0").unwrap_or(VERSION);
                     let help = format!(
-                        "万物搜索 · 普通版 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\nCtrl+1～4：依次按名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
+                        "万物搜索 · 预览版 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\nCtrl+1～4：依次按名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
                     );
                     MessageBoxW(
                         self.hwnd,
                         wide(&help).as_ptr(),
-                        wide("万物搜索 · 普通版 · 使用说明与关于").as_ptr(),
+                        wide("万物搜索 · 预览版 · 使用说明与关于").as_ptr(),
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
@@ -2005,17 +2205,12 @@ impl App {
     }
     unsafe fn add_tray(&mut self) {
         unsafe {
-            self.tray = zeroed();
-            self.tray.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            self.tray.hWnd = self.hwnd;
-            self.tray.uID = 1;
-            self.tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            self.tray.uCallbackMessage = TRAY;
-            self.tray.hIcon = self.icon;
-            for (a, b) in self.tray.szTip.iter_mut().zip(wide(PRODUCT)) {
-                *a = b;
-            }
-            self.tray_ok = Shell_NotifyIconW(NIM_ADD, &self.tray) != 0;
+            let mut id: NOTIFYICONIDENTIFIER = zeroed();
+            id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+            id.hWnd = crate::supervisor::worker_endpoint().map_or(null_mut(), |ep| ep.hwnd as HWND);
+            id.uID = 1;
+            let mut rect: RECT = zeroed();
+            self.tray_ok = Shell_NotifyIconGetRect(&id, &mut rect) == 0;
         }
     }
     unsafe fn show(&mut self) {
@@ -2028,10 +2223,18 @@ impl App {
                     serde_json::json!({"search_dirty":self.search_dirty,"had_index":self.had_index}),
                 );
             }
-            ShowWindow(self.hwnd, SW_RESTORE);
+            ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
             if IsWindowVisible(self.hwnd) == 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
             }
+            self.layout();
             if let Some(clock) = clock {
                 trace_note(
                     self.hwnd,
@@ -2070,14 +2273,14 @@ impl App {
     unsafe fn tray_menu(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, 1, wide("打开万物搜索 · 普通版").as_ptr());
+            AppendMenuW(menu, MF_STRING, 1, wide("打开万物搜索").as_ptr());
             AppendMenuW(menu, MF_STRING, SETTINGS as usize, wide("设置").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(
                 menu,
                 MF_STRING,
                 EXIT as usize,
-                wide("退出万物搜索 · 普通版").as_ptr(),
+                wide("退出万物搜索").as_ptr(),
             );
             let mut point: POINT = zeroed();
             GetCursorPos(&mut point);
@@ -2109,12 +2312,12 @@ impl App {
             }
             let s = self.dpi as i32;
             let width = 700 * s / 96;
-            let height = 600 * s / 96;
+            let height = 640 * s / 96;
             let state = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
             self.settings = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
                 wide(SETTINGS_CLASS).as_ptr(),
-                wide("万物搜索 · 普通版 · 设置").as_ptr(),
+                wide("万物搜索 · 预览版 · 设置").as_ptr(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -2208,7 +2411,7 @@ impl App {
                 ),
                 (
                     AUTOSTART,
-                    "登录时启动万物搜索 · 普通版(&A)",
+                    "登录时启动万物搜索预览版(&A)",
                     autostart_enabled(),
                 ),
                 (
@@ -2234,6 +2437,29 @@ impl App {
                 "修改范围后自动重建；登录启动时隐藏主窗。中文检索示例：if 匹配陈、趁、辰；cc 匹配陈辰。",
                 0,
                 2103,
+            );
+            self.child(hwnd, "STATIC", "后台可见时释放等待（秒）(&B)", 0, 2112);
+            self.child(
+                hwnd,
+                "EDIT",
+                &self.config.background_release_seconds.to_string(),
+                WS_TABSTOP | ES_NUMBER as u32,
+                BACKGROUND_SECONDS,
+            );
+            self.child(hwnd, "STATIC", "最小化或托盘时释放等待（秒）(&N)", 0, 2113);
+            self.child(
+                hwnd,
+                "EDIT",
+                &self.config.tray_release_seconds.to_string(),
+                WS_TABSTOP | ES_NUMBER as u32,
+                TRAY_SECONDS,
+            );
+            self.child(
+                hwnd,
+                "STATIC",
+                "缓冲期后仅保留轻量唤醒进程；文件变化通知溢出时，唤醒后会重新校验索引。",
+                0,
+                2114,
             );
             self.child(hwnd, "STATIC", "", 0, SETTING_STATUS);
             self.child(
@@ -2262,18 +2488,23 @@ impl App {
             let place = |id: u16, x: i32, y: i32, w: i32, h: i32| {
                 MoveWindow(GetDlgItem(hwnd, id as i32), p(x), p(y), w, h, 1);
             };
-            place(2101, 20, 18, width - p(40), p(28));
-            place(ROOTS, 20, 48, width - p(40), p(36));
-            place(2102, 20, 98, width - p(40), p(28));
-            place(EXCLUDED, 20, 128, width - p(40), p(36));
+            place(2101, 20, 16, width - p(40), p(24));
+            place(ROOTS, 20, 42, width - p(40), p(30));
+            place(2102, 20, 80, width - p(40), p(24));
+            place(EXCLUDED, 20, 106, width - p(40), p(30));
             for (i, id) in [HIDDEN, CLOSE_TRAY, START_HIDDEN, WATCH, AUTOSTART, PHONETIC]
                 .into_iter()
                 .enumerate()
             {
-                place(id, 20, 180 + i as i32 * 32, width - p(40), p(28));
+                place(id, 20, 146 + i as i32 * 28, width - p(40), p(26));
             }
-            place(2103, 20, 384, width - p(40), p(44));
-            place(SETTING_STATUS, 20, 436, width - p(40), p(48));
+            place(2103, 20, 320, width - p(40), p(44));
+            place(2112, 20, 372, p(400), p(30));
+            place(BACKGROUND_SECONDS, 450, 372, p(100), p(30));
+            place(2113, 20, 410, p(410), p(30));
+            place(TRAY_SECONDS, 450, 410, p(100), p(30));
+            place(2114, 20, 448, width - p(40), p(44));
+            place(SETTING_STATUS, 20, 500, width - p(40), p(44));
             let y = rect.bottom - p(48);
             MoveWindow(
                 GetDlgItem(hwnd, SAVE as i32),
@@ -2348,6 +2579,25 @@ impl App {
                 );
                 return;
             }
+            let seconds = |id: u16| {
+                text(GetDlgItem(hwnd, id as i32))
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| (1..=3600).contains(v))
+            };
+            let (Some(background), Some(tray)) =
+                (seconds(BACKGROUND_SECONDS), seconds(TRAY_SECONDS))
+            else {
+                set_text(
+                    GetDlgItem(hwnd, SETTING_STATUS as i32),
+                    "后台与托盘释放等待时间必须是 1 至 3600 秒的整数。",
+                );
+                SetFocus(GetDlgItem(hwnd, BACKGROUND_SECONDS as i32));
+                return;
+            };
+            next.background_release_seconds = background;
+            next.tray_release_seconds = tray;
             let previous_autostart = autostart_enabled();
             let wanted = checked(GetDlgItem(hwnd, AUTOSTART as i32));
             if let Err(e) = write_autostart(wanted) {
@@ -2371,10 +2621,10 @@ impl App {
             self.search_settings_error = None;
             self.close_settings();
             self.notice("设置已保存并生效。".into());
-            if indexing_changed {
-                self.start_index(false);
-            } else if watch_changed {
-                self.start_watch();
+            crate::supervisor::notify_host(crate::supervisor::CONFIG_CHANGED, 0);
+            // A scope/monitor change must create a new host feed and nonce.
+            if indexing_changed || watch_changed {
+                return;
             }
             if phonetic_changed && !indexing_changed {
                 self.queue_search();
@@ -2778,7 +3028,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_CREATE => match app.create_controls() {
                 Ok(()) => 0,
                 Err(error) => {
-                    app.startup_error = Some(format!("无法初始化万物搜索 · 普通版窗口：{error:#}"));
+                    app.startup_error = Some(format!("无法初始化万物搜索窗口：{error:#}"));
                     -1
                 }
             },
@@ -2864,10 +3114,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.events();
                 0
             }
+            WM_TIMER if w == 32 => {
+                if crate::supervisor::validate_worker_owner(&app.config_dir).is_err() {
+                    app.exiting = true;
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                0
+            }
             CONTROL => {
                 match w {
                     0 => {}
                     2 => app.show_settings(),
+                    4 => {
+                        if app.indexing
+                            || !app.settings.is_null()
+                            || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(
+                                hwnd,
+                            ) == 0
+                        {
+                            crate::supervisor::notify_host(crate::supervisor::WORKER_ASLEEP, 0);
+                            return 0;
+                        }
+                        app.hibernating = true;
+                        app.exiting = true;
+                        app.defer_search();
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    5 => {
+                        app.exiting = true;
+                        app.defer_search();
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
                     3 => {
                         app.exiting = true;
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -2999,6 +3276,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     );
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
+                    if let Err(e) =
+                        crate::supervisor::write_session(&app.config_dir, &app.capture_session())
+                    {
+                        app.exiting = false;
+                        app.hibernating = false;
+                        app.notice(format!("无法保存窗口状态，已暂缓休眠或退出：{e:#}"));
+                        crate::supervisor::notify_host(crate::supervisor::WORKER_ASLEEP, 0);
+                        return 0;
+                    }
                     drop(app);
                     DestroyWindow(hwnd);
                 }
@@ -3010,10 +3296,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.exiting = true;
                 app.cancel.store(true, Ordering::Release);
                 app.close_settings();
-                if app.tray_ok {
-                    Shell_NotifyIconW(NIM_DELETE, &app.tray);
-                    app.tray_ok = false;
-                }
                 PostQuitMessage(0);
                 0
             }

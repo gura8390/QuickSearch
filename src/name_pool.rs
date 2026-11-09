@@ -373,7 +373,10 @@ mod tests {
         let compact = deduplicate_names(&mut entries, &arena).unwrap().unwrap();
         assert_eq!(compact, "a.txtb.txtc.txt");
         assert_eq!(
-            entries.iter().map(|entry| entry.name_start).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry.name_start)
+                .collect::<Vec<_>>(),
             [0, 0, 5, 5, 10, 0, 10]
         );
         assert_eq!(names_at(&entries, &compact), expected_names);

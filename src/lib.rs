@@ -10,4 +10,5 @@ pub mod ntfs;
 mod parallel;
 mod phonetic;
 pub mod query;
+pub mod resume;
 pub mod watch;
