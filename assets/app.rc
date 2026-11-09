@@ -13,12 +13,12 @@ BEGIN
  BEGIN
   BLOCK "080404B0"
   BEGIN
-   VALUE "FileDescription", "万物搜索 · 预览版\0"
-   VALUE "ProductName", "万物搜索 · 预览版\0"
+   VALUE "FileDescription", "极搜\0"
+   VALUE "ProductName", "极搜\0"
    VALUE "FileVersion", "1.1\0"
    VALUE "ProductVersion", "1.1\0"
    VALUE "InternalName", "WanWuSearch\0"
-   VALUE "OriginalFilename", "WanWuSearch.exe\0"
+   VALUE "OriginalFilename", "极搜.exe\0"
   END
  END
  BLOCK "VarFileInfo"

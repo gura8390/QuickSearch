@@ -2,6 +2,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub const PRODUCT_NAME: &str = "极搜";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -146,7 +148,7 @@ pub fn autostart_enabled() -> bool {
         use windows_sys::Win32::System::Registry::*;
         let mut bytes = 0;
         let key = wide(RUN_KEY);
-        let name = wide("万物搜索预览版");
+        let name = wide(PRODUCT_NAME);
         if RegGetValueW(
             HKEY_CURRENT_USER,
             key.as_ptr(),
@@ -202,7 +204,7 @@ pub fn write_autostart(enabled: bool) -> Result<()> {
         if status != 0 {
             bail!("无法打开登录启动设置（Windows 错误 {status}）");
         }
-        let name = wide("万物搜索预览版");
+        let name = wide(PRODUCT_NAME);
         let status = if enabled {
             let executable = std::env::current_exe().context("无法取得程序路径")?;
             let value = wide(&format!("\"{}\" --tray", executable.display()));

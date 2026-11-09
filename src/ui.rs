@@ -280,7 +280,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             .as_ptr(),
         );
         if mutex.is_null() {
-            return Err(anyhow!("无法创建万物搜索实例锁：{}", GetLastError()));
+            return Err(anyhow!("无法创建极搜实例锁：{}", GetLastError()));
         }
         let already = GetLastError() == ERROR_ALREADY_EXISTS;
         let _instance = InstanceHandle(mutex);
@@ -293,13 +293,13 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 }
                 thread::sleep(std::time::Duration::from_millis(10));
             }
-            return Err(anyhow!("同一配置的万物搜索正在启动，请稍后重试。"));
+            return Err(anyhow!("同一配置的极搜正在启动，请稍后重试。"));
         }
         if command == 3 {
             return Ok(());
         }
-        let config = AppConfig::load(&config_dir).context("无法读取万物搜索设置")?;
-        let endpoint = crate::supervisor::worker_endpoint().context("缺少预览版唤醒进程")?;
+        let config = AppConfig::load(&config_dir).context("无法读取极搜设置")?;
+        let endpoint = crate::supervisor::worker_endpoint().context("缺少极搜唤醒进程")?;
         let resume_client = wanwu_search::resume::ResumeClient::connect(endpoint, &config_dir)?;
         let _accessibility_apartment = header_accessibility::AccessibilityApartment::initialize()
             .context("无法启动列标题无障碍支持")?;
@@ -345,7 +345,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 ..zeroed()
             };
             if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(anyhow!("无法注册万物搜索窗口：{}", GetLastError()));
+                return Err(anyhow!("无法注册极搜窗口：{}", GetLastError()));
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -423,7 +423,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             let message = state
                 .startup_error
                 .clone()
-                .unwrap_or_else(|| format!("无法创建万物搜索窗口：{code}"));
+                .unwrap_or_else(|| format!("无法创建极搜窗口：{code}"));
             DeleteObject(state.font);
             DeleteObject(state.title_font);
             DeleteObject(state.brush);
@@ -775,7 +775,7 @@ impl App {
                 self.title_font as usize,
                 1,
             );
-            self.child(self.hwnd, "STATIC", "预览版 · 后台分级休眠", 0, 1101);
+            self.child(self.hwnd, "STATIC", "后台分级休眠", 0, 1101);
             self.child(self.hwnd, "STATIC", "搜索文件或目录(&F)", 0, 1102);
             self.child(
                 self.hwnd,
@@ -2190,12 +2190,12 @@ impl App {
                     };
                     let version = VERSION.strip_suffix(".0").unwrap_or(VERSION);
                     let help = format!(
-                        "万物搜索 · 预览版 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\nCtrl+1～4：依次按名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
+                        "极搜 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\nCtrl+1～4：依次按名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
                     );
                     MessageBoxW(
                         self.hwnd,
                         wide(&help).as_ptr(),
-                        wide("万物搜索 · 预览版 · 使用说明与关于").as_ptr(),
+                        wide("极搜 · 使用说明与关于").as_ptr(),
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
@@ -2273,15 +2273,10 @@ impl App {
     unsafe fn tray_menu(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, 1, wide("打开万物搜索").as_ptr());
+            AppendMenuW(menu, MF_STRING, 1, wide("打开极搜").as_ptr());
             AppendMenuW(menu, MF_STRING, SETTINGS as usize, wide("设置").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                EXIT as usize,
-                wide("退出万物搜索").as_ptr(),
-            );
+            AppendMenuW(menu, MF_STRING, EXIT as usize, wide("退出极搜").as_ptr());
             let mut point: POINT = zeroed();
             GetCursorPos(&mut point);
             SetForegroundWindow(self.hwnd);
@@ -2317,7 +2312,7 @@ impl App {
             self.settings = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
                 wide(SETTINGS_CLASS).as_ptr(),
-                wide("万物搜索 · 预览版 · 设置").as_ptr(),
+                wide("极搜 · 设置").as_ptr(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -2409,11 +2404,7 @@ impl App {
                     "监测文件变化并更新索引(&W)",
                     self.config.watch_changes,
                 ),
-                (
-                    AUTOSTART,
-                    "登录时启动万物搜索预览版(&A)",
-                    autostart_enabled(),
-                ),
+                (AUTOSTART, "登录时启动极搜(&A)", autostart_enabled()),
                 (
                     PHONETIC,
                     "启用小鹤双拼和首字母检索(&P)",
@@ -3028,7 +3019,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_CREATE => match app.create_controls() {
                 Ok(()) => 0,
                 Err(error) => {
-                    app.startup_error = Some(format!("无法初始化万物搜索窗口：{error:#}"));
+                    app.startup_error = Some(format!("无法初始化极搜窗口：{error:#}"));
                     -1
                 }
             },

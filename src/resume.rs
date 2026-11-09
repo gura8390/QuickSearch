@@ -1343,7 +1343,7 @@ fn process_identity(pid: u32) -> Result<ProcessIdentity> {
 }
 #[cfg(not(windows))]
 fn process_identity(_: u32) -> Result<ProcessIdentity> {
-    bail!("当前系统不支持预览版后台恢复")
+    bail!("当前系统不支持后台恢复")
 }
 fn current_identity() -> Result<ProcessIdentity> {
     process_identity(std::process::id())
@@ -1368,7 +1368,7 @@ fn ensure_same_image(pid: u32) -> Result<()> {
 }
 #[cfg(not(windows))]
 fn ensure_same_image(_: u32) -> Result<()> {
-    bail!("当前系统不支持预览版后台恢复")
+    bail!("当前系统不支持后台恢复")
 }
 #[cfg(windows)]
 fn new_nonce() -> Result<String> {
@@ -1378,7 +1378,7 @@ fn new_nonce() -> Result<String> {
 }
 #[cfg(not(windows))]
 fn new_nonce() -> Result<String> {
-    bail!("当前系统不支持预览版后台恢复")
+    bail!("当前系统不支持后台恢复")
 }
 fn validate_endpoint(endpoint: &Endpoint) -> Result<()> {
     ensure!(
@@ -1434,7 +1434,7 @@ fn signal(endpoint: &Endpoint) -> Result<()> {
 }
 #[cfg(not(windows))]
 fn signal(_: &Endpoint) -> Result<()> {
-    bail!("当前系统不支持预览版后台恢复")
+    bail!("当前系统不支持后台恢复")
 }
 
 #[cfg(test)]

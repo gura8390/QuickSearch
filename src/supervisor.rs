@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
-pub const PRODUCT: &str = "万物搜索 · 预览版";
+pub use wanwu_search::config::PRODUCT_NAME as PRODUCT;
 pub const WORKER_CONTROL: u32 = WM_APP + 21;
 pub const REGISTER: u32 = WM_APP + 63;
 pub const WORKER_STATE: u32 = WM_APP + 64;
@@ -69,11 +69,11 @@ pub fn worker_endpoint() -> Option<&'static Endpoint> {
         .as_ref()
 }
 pub fn validate_worker_owner(_dir: &Path) -> Result<()> {
-    let ep = worker_endpoint().context("预览版搜索进程缺少唤醒进程身份，不能独立启动内部入口")?;
+    let ep = worker_endpoint().context("极搜搜索进程缺少唤醒进程身份，不能独立启动内部入口")?;
     unsafe {
         let mut pid = 0;
         if GetWindowThreadProcessId(ep.hwnd as HWND, &mut pid) == 0 || pid != ep.host_pid {
-            bail!("预览版唤醒窗口身份已失效");
+            bail!("极搜唤醒窗口身份已失效");
         }
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -81,13 +81,13 @@ pub fn validate_worker_owner(_dir: &Path) -> Result<()> {
             ep.host_pid,
         );
         if h.is_null() {
-            bail!("无法连接预览版唤醒进程");
+            bail!("无法连接极搜唤醒进程");
         }
         let matches = created_filetime(h).is_ok_and(|t| t == ep.host_created)
             && WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
         CloseHandle(h);
         if !matches {
-            bail!("预览版唤醒进程已退出或身份发生变化");
+            bail!("极搜唤醒进程已退出或身份发生变化");
         }
     }
     Ok(())
@@ -145,7 +145,7 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
             }
             let error = std::io::Error::last_os_error();
             if attempt == 7 || !matches!(error.raw_os_error(), Some(5 | 32)) {
-                return Err(error).context("无法保存预览版运行状态");
+                return Err(error).context("无法保存极搜运行状态");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -303,7 +303,7 @@ impl Host {
         }
         cmd.arg("--error-file")
             .arg(self.dir.join("preview-worker-error.txt"));
-        let mut child = cmd.spawn().context("无法启动预览版搜索进程")?;
+        let mut child = cmd.spawn().context("无法启动极搜搜索进程")?;
         let h = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION
@@ -317,7 +317,7 @@ impl Host {
         if h.is_null() {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("无法绑定预览版搜索进程身份");
+            bail!("无法绑定极搜搜索进程身份");
         }
         let ch = Handle(h);
         let created = match created_filetime(ch.0) {
@@ -331,7 +331,7 @@ impl Host {
         if unsafe { AssignProcessToJobObject(self.job.0, ch.0) } == 0 {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(std::io::Error::last_os_error()).context("无法建立预览版进程清理边界");
+            return Err(std::io::Error::last_os_error()).context("无法建立极搜进程清理边界");
         }
         if let Err(e) = self.feed.register_worker(child.id()) {
             let _ = child.kill();
@@ -477,7 +477,7 @@ impl Host {
                         }
                     }
                     Err(e) => {
-                        self.last_error = Some(format!("无法应用预览版索引设置：{e:#}"));
+                        self.last_error = Some(format!("无法应用索引设置：{e:#}"));
                         unsafe {
                             self.sleep_window();
                         }
@@ -655,10 +655,10 @@ impl Host {
 unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, 1, wide("打开万物搜索").as_ptr());
+        AppendMenuW(menu, MF_STRING, 1, wide("打开极搜").as_ptr());
         AppendMenuW(menu, MF_STRING, SETTINGS, wide("设置").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 1010, wide("退出万物搜索").as_ptr());
+        AppendMenuW(menu, MF_STRING, 1010, wide("退出极搜").as_ptr());
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
         SetForegroundWindow(hwnd);
@@ -677,7 +677,7 @@ unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
     }
 }
 pub fn run(dir: PathBuf) -> Result<()> {
-    let dir = dir.canonicalize().context("无法规范预览版配置目录")?;
+    let dir = dir.canonicalize().context("无法规范极搜配置目录")?;
     unsafe {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         dir.to_string_lossy()
@@ -704,7 +704,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             wide(&format!("Local\\WanWuSearch.Preview.Host.{identity:016x}")).as_ptr(),
         );
         if mutex.is_null() {
-            bail!("无法创建预览版实例锁");
+            bail!("无法创建极搜实例锁");
         }
         let already = GetLastError() == ERROR_ALREADY_EXISTS;
         let _mutex = Handle(mutex);
@@ -717,7 +717,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            bail!("预览版正在启动，请稍后重试");
+            bail!("极搜正在启动，请稍后重试");
         }
         if intent == 3 {
             return Ok(());
@@ -730,12 +730,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
             wide(&format!("Local\\WanWuSearch.{identity:016x}")).as_ptr(),
         );
         if profile_mutex.is_null() {
-            bail!("无法锁定预览版配置目录");
+            bail!("无法锁定极搜配置目录");
         }
         let profile_in_use = GetLastError() == ERROR_ALREADY_EXISTS;
         let _profile_mutex = Handle(profile_mutex);
         if profile_in_use {
-            bail!("此配置目录正由普通版或另一实例使用，请为预览版使用独立目录");
+            bail!("此配置目录正由另一实例使用，请为极搜使用独立目录");
         }
         let config = AppConfig::load(&dir)?;
         if !(1..=3600).contains(&config.background_release_seconds)
@@ -746,7 +746,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         let feed = HostFeed::start(&scan_options(&config, &dir), config.watch_changes, &dir)?;
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
-            bail!("无法创建预览版进程清理边界");
+            bail!("无法创建极搜进程清理边界");
         }
         let job = Handle(job);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
@@ -758,7 +758,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         ) == 0
         {
-            bail!("无法设置预览版子进程退出清理");
+            bail!("无法设置极搜子进程退出清理");
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
@@ -775,7 +775,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             ..zeroed()
         };
         if RegisterClassExW(&wc) == 0 {
-            bail!("无法注册预览版唤醒窗口");
+            bail!("无法注册极搜唤醒窗口");
         }
         let font_face = wide(crate::ui::preferred_font_face());
         let font = CreateFontW(
@@ -841,7 +841,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         );
         if hwnd.is_null() {
             drop(Box::from_raw(raw));
-            bail!("无法创建预览版唤醒窗口");
+            bail!("无法创建极搜唤醒窗口");
         }
         {
             let mut host = (*raw).borrow_mut();
@@ -867,7 +867,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 break;
             }
             if got < 0 {
-                failure = Some(anyhow!("预览版唤醒消息读取失败"));
+                failure = Some(anyhow!("极搜唤醒消息读取失败"));
                 break;
             }
             if IsDialogMessageW(hwnd, &msg) == 0 {

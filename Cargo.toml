@@ -3,7 +3,7 @@ name = "wanwu-search"
 version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "万物搜索：独立 Rust 文件索引与搜索"
+description = "极搜：独立 Rust 文件索引与搜索"
 license = "MIT"
 build = "build.rs"
 

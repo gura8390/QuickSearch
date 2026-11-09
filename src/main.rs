@@ -12,7 +12,7 @@ use wanwu_search::{config, engine, query, watch};
 
 fn main() {
     if let Err(error) = dispatch() {
-        let message = format!("万物搜索运行失败：{error:#}");
+        let message = format!("{name}运行失败：{error:#}", name = config::PRODUCT_NAME);
         if let Some(path) = std::env::args_os()
             .skip(1)
             .collect::<Vec<_>>()

@@ -158,7 +158,7 @@ fn build_pool(configuration: WorkerConfiguration) -> Option<ThreadPool> {
         // Keep Rust's usual worker stack allowance; this reserves address
         // space rather than committing two MiB of resident RAM per worker.
         .stack_size(2 * 1024 * 1024)
-        .thread_name(|id| format!("万物搜索-查询-{id}"))
+        .thread_name(|id| format!("极搜-查询-{id}"))
         .build()
         .ok()
 }
