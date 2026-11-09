@@ -3,13 +3,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{Hash, Hasher},
     mem::{size_of, zeroed},
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wanwu_search::{
@@ -33,11 +33,54 @@ pub const WORKER_ASLEEP: u32 = WM_APP + 66;
 const HOST_CONTROL: u32 = WM_APP + 67;
 const TRAY: u32 = WM_APP + 68;
 const HOST_DESTROY: u32 = WM_APP + 69;
+const WORKER_OPERATION: u32 = WM_APP + 70;
+const RECOVERY_NOTICE: u32 = WM_APP + 71;
 const TICK: usize = 31;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const WAKE: usize = 3002;
 const SETTINGS: usize = 3003;
 const EXIT: usize = 3004;
+const RECOVER: usize = 3005;
+
+#[derive(Clone, Copy)]
+#[repr(isize)]
+pub enum WorkerOperation {
+    WindowMessages,
+    ApplyResults,
+    RestoreSelection,
+    GridGetItem,
+    GridCellRead,
+    DrawResult,
+}
+impl WorkerOperation {
+    fn description(code: isize) -> &'static str {
+        match code {
+            x if x == Self::ApplyResults as isize => "应用搜索结果",
+            x if x == Self::RestoreSelection as isize => "恢复结果选择",
+            x if x == Self::GridGetItem as isize => "无障碍表格 Grid.GetItem",
+            x if x == Self::GridCellRead as isize => "无障碍单元格读取",
+            x if x == Self::DrawResult as isize => "绘制搜索结果",
+            _ => "窗口消息处理，未处于已标记的操作",
+        }
+    }
+}
+
+thread_local! {
+    static OPERATION: Cell<WorkerOperation> = const { Cell::new(WorkerOperation::WindowMessages) };
+}
+
+pub struct OperationGuard(WorkerOperation);
+pub fn track_operation(operation: WorkerOperation) -> OperationGuard {
+    let previous = OPERATION.with(|current| current.replace(operation));
+    notify_host(WORKER_OPERATION, operation as isize);
+    OperationGuard(previous)
+}
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        OPERATION.with(|current| current.set(self.0));
+        notify_host(WORKER_OPERATION, self.0 as isize);
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -177,6 +220,43 @@ struct Worker {
     hwnd: HWND,
     ready: bool,
     indexing: bool,
+    operation: isize,
+}
+struct RecoveryCheck {
+    started: Instant,
+    phase: String,
+    pid: u32,
+    hwnd: HWND,
+    first_timeout: Option<Instant>,
+    probe: Option<mpsc::Receiver<ProbeResult>>,
+}
+struct ProbeResult {
+    responded: bool,
+    timed_out: bool,
+    error: u32,
+}
+fn probe_response(hwnd: usize) -> ProbeResult {
+    let started = Instant::now();
+    let (responded, error) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let responded = SendMessageTimeoutW(
+            hwnd as HWND,
+            WM_NULL,
+            0,
+            0,
+            SMTO_BLOCK | SMTO_ERRORONEXIT,
+            250,
+            null_mut(),
+        ) != 0;
+        (responded, GetLastError())
+    };
+    ProbeResult {
+        responded,
+        timed_out: !responded
+            && (error == ERROR_TIMEOUT
+                || (error == ERROR_SUCCESS && started.elapsed() >= Duration::from_millis(250))),
+        error,
+    }
 }
 struct Host {
     hwnd: HWND,
@@ -207,6 +287,8 @@ struct Host {
     suppress_activation_wake: bool,
     menu_active: bool,
     exit_requested: Option<Instant>,
+    recovery_check: Option<RecoveryCheck>,
+    recovery_notice: Option<String>,
 }
 impl Host {
     unsafe fn add_tray(&mut self) {
@@ -347,6 +429,7 @@ impl Host {
             hwnd: null_mut(),
             ready: false,
             indexing: true,
+            operation: WorkerOperation::WindowMessages as isize,
         });
         unsafe {
             self.status("正在唤醒搜索引擎并校验文件变化…");
@@ -370,6 +453,7 @@ impl Host {
     }
     unsafe fn request_exit(&mut self) {
         self.exiting = true;
+        self.recovery_check = None;
         self.exit_requested.get_or_insert_with(Instant::now);
         self.set_phase("exiting", "用户退出应用");
         if let Some(w) = &self.worker {
@@ -382,6 +466,138 @@ impl Host {
             unsafe {
                 PostMessageW(self.hwnd, HOST_DESTROY, 0, 0);
             }
+        }
+    }
+    fn recovery_dialog(&mut self, message: String) {
+        self.recovery_notice = Some(message);
+        unsafe { PostMessageW(self.hwnd, RECOVERY_NOTICE, 0, 0) };
+    }
+    fn start_recovery(&mut self) {
+        if self.exiting || self.recovery_check.is_some() || self.phase == "recovering" {
+            return;
+        }
+        let Some(worker) = self.worker.as_ref().filter(|w| !w.hwnd.is_null()) else {
+            self.recovery_dialog("搜索窗口当前未运行或尚未建立，无法检查窗口是否响应。".into());
+            return;
+        };
+        self.recovery_check = Some(RecoveryCheck {
+            started: Instant::now(),
+            phase: self.phase.clone(),
+            pid: worker.child.id(),
+            hwnd: worker.hwnd,
+            first_timeout: None,
+            probe: None,
+        });
+        self.check_recovery();
+    }
+    fn check_recovery(&mut self) {
+        let Some(mut check) = self.recovery_check.take() else {
+            return;
+        };
+        if check
+            .first_timeout
+            .is_some_and(|time| time.elapsed() < Duration::from_millis(600))
+        {
+            self.recovery_check = Some(check);
+            return;
+        }
+        let Some(worker) = self
+            .worker
+            .as_mut()
+            .filter(|w| w.child.id() == check.pid && w.hwnd == check.hwnd && !w.hwnd.is_null())
+        else {
+            self.recovery_dialog("诊断期间搜索窗口已关闭或被替换。".into());
+            return;
+        };
+        let worker_created = worker.created;
+        let mut owner = 0;
+        let gui_thread = unsafe { GetWindowThreadProcessId(check.hwnd, &mut owner) };
+        if owner != check.pid || gui_thread == 0 {
+            self.recovery_dialog("诊断期间搜索窗口已失效。".into());
+            return;
+        }
+        let Some(probe) = &check.probe else {
+            let (send, receive) = mpsc::channel();
+            let hwnd = check.hwnd as usize;
+            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                let _ = send.send(probe_response(hwnd));
+            }) {
+                self.recovery_dialog(format!("无法启动独立窗口探测：{error}"));
+                return;
+            }
+            check.probe = Some(receive);
+            self.recovery_check = Some(check);
+            return;
+        };
+        let result = match probe.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) if check.started.elapsed() < Duration::from_secs(4) => {
+                self.recovery_check = Some(check);
+                return;
+            }
+            Err(_) => {
+                self.recovery_dialog("独立窗口探测未返回，无法确认搜索窗口无响应。".into());
+                return;
+            }
+        };
+        let operation = WorkerOperation::description(worker.operation);
+        let timeouts = u8::from(check.first_timeout.is_some()) + u8::from(result.timed_out);
+        if timeouts == 1 && result.timed_out {
+            check.first_timeout = Some(Instant::now());
+            check.probe = None;
+            self.recovery_check = Some(check);
+            return;
+        }
+        let (outcome, mut message) = if result.responded {
+            (
+                "responsive",
+                format!("搜索窗口已回应诊断。最近阶段为{operation}。搜索进程继续运行。"),
+            )
+        } else if timeouts == 2 && matches!(worker.child.try_wait(), Ok(None)) {
+            match worker.child.kill() {
+                Ok(()) => (
+                    "terminated",
+                    format!(
+                        "搜索窗口连续两次未回应。最近阶段为{operation}。已结束本实例的搜索进程，可按“继续搜索”重新打开。"
+                    ),
+                ),
+                Err(error) => (
+                    "termination_failed",
+                    format!("搜索窗口未回应，结束搜索进程失败：{error}"),
+                ),
+            }
+        } else {
+            (
+                "probe_failed",
+                format!(
+                    "诊断未能确认搜索窗口仍在运行并且无响应。Windows 状态码 {}。",
+                    result.error
+                ),
+            )
+        };
+        let path = self.dir.join("ui-recovery.json");
+        let record = serde_json::json!({
+            "schema": "wanwu.ui-recovery.v1", "timestamp_unix_ms": now_ms(),
+            "host_pid": std::process::id(), "worker_pid": check.pid, "worker_created_filetime": worker_created,
+            "hwnd": check.hwnd as usize, "gui_thread_id": gui_thread, "phase_before": check.phase,
+            "worker_operation": operation, "timeouts": timeouts, "last_win32_error": result.error,
+            "elapsed_ms": check.started.elapsed().as_millis(), "outcome": outcome,
+        });
+        match atomic_json(&path, &record) {
+            Ok(()) => message.push_str(&format!("诊断记录：{}。", path.display())),
+            Err(error) => message.push_str(&format!("无法写入诊断记录：{error:#}。")),
+        }
+        if outcome == "terminated" {
+            self.feed
+                .invalidate_snapshot("搜索窗口未回应，已结束进程，重新打开时需校验索引");
+            self.hibernating = false;
+            self.restarting = false;
+            self.pending_show = false;
+            self.pending_settings = false;
+            self.last_error = Some(message);
+            self.set_phase("recovering", "正在回收未回应的搜索进程");
+        } else {
+            self.recovery_dialog(message);
         }
     }
     unsafe fn sleep_window(&mut self) {
@@ -452,10 +668,23 @@ impl Host {
         if let Some(code) = stopped {
             self.worker.take();
             self.background_since = None;
+            self.recovery_check = None;
             if self.exiting {
                 self.set_phase("exiting", "搜索进程已结束，正在退出唤醒进程");
                 unsafe {
                     PostMessageW(self.hwnd, HOST_DESTROY, 0, 0);
+                }
+                return;
+            }
+            if self.phase == "recovering" {
+                self.sleep_was_hidden = false;
+                self.sleep_was_minimized = false;
+                unsafe {
+                    self.sleep_window();
+                }
+                self.set_phase("error", "已结束无响应的搜索进程，保留唤醒入口");
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOWNORMAL);
                 }
                 return;
             }
@@ -520,7 +749,16 @@ impl Host {
             }
             return;
         }
-        if self.exiting || self.hibernating || self.restarting || self.menu_active {
+        if self.recovery_check.is_some() {
+            self.check_recovery();
+            return;
+        }
+        if self.exiting
+            || self.hibernating
+            || self.restarting
+            || self.menu_active
+            || self.phase == "recovering"
+        {
             self.write_runtime();
             return;
         }
@@ -657,6 +895,7 @@ unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, 1, wide("打开极搜").as_ptr());
         AppendMenuW(menu, MF_STRING, SETTINGS, wide("设置").as_ptr());
+        AppendMenuW(menu, MF_STRING, RECOVER, wide("诊断并恢复无响应").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 1010, wide("退出极搜").as_ptr());
         let mut point: POINT = zeroed();
@@ -823,6 +1062,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
             suppress_activation_wake: false,
             menu_active: false,
             exit_requested: None,
+            recovery_check: None,
+            recovery_notice: None,
         }));
         let raw = Box::into_raw(host);
         let hwnd = CreateWindowExW(
@@ -1062,6 +1303,29 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 }
                 0
             }
+            WORKER_OPERATION => {
+                if let Some(worker) = host
+                    .worker
+                    .as_mut()
+                    .filter(|child| child.child.id() == w as u32)
+                {
+                    worker.operation = l;
+                }
+                0
+            }
+            RECOVERY_NOTICE => {
+                let message = host.recovery_notice.take();
+                drop(host);
+                if let Some(message) = message {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&message).as_ptr(),
+                        wide("极搜 · 无响应诊断").as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                0
+            }
             WORKER_ASLEEP => {
                 if host
                     .worker
@@ -1101,6 +1365,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                             match command as usize {
                                 1 => host.wake(false),
                                 SETTINGS => host.wake(true),
+                                RECOVER => host.start_recovery(),
                                 1010 => host.request_exit(),
                                 _ => {}
                             }

@@ -197,6 +197,8 @@ pub struct SnapshotReceipt {
     pub scope_key: String,
     pub database: DatabaseFingerprint,
     pub applied_seq: u64,
+    #[serde(default)]
+    pub prepared_name_bytes: Option<u64>,
     pub ui_state: serde_json::Value,
     pub fast_resume: bool,
     pub reason: Option<String>,
@@ -721,6 +723,12 @@ impl HostFeed {
             .unwrap_or_else(|e| e.into_inner())
             .status()
     }
+    pub fn invalidate_snapshot(&self, reason: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .invalidate(reason);
+    }
     /// Root's supervisor WindowProc calls this only for RPC_MESSAGE. The
     /// message carries no sender-owned pointer; all paths are fixed below.
     pub fn on_request(&mut self) -> isize {
@@ -810,6 +818,7 @@ impl HostFeed {
                     database,
                     ui_state,
                     full_rebuild,
+                    prepared_name_bytes,
                 } => {
                     ensure!(
                         serde_json::to_vec(&ui_state)?.len() <= MAX_UI_BYTES,
@@ -834,6 +843,7 @@ impl HostFeed {
                         scope_key: self.scope.clone(),
                         database,
                         applied_seq: seq,
+                        prepared_name_bytes,
                         ui_state,
                         fast_resume: fast,
                         reason: s.reason.clone(),
@@ -866,6 +876,8 @@ enum Operation {
         database: DatabaseFingerprint,
         ui_state: serde_json::Value,
         full_rebuild: bool,
+        #[serde(default)]
+        prepared_name_bytes: Option<u64>,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -943,11 +955,28 @@ impl ResumeClient {
             .hint
             .clone()
     }
+    /// Recheck host eligibility after the worker has attached its journal.
+    pub fn confirm_loaded_snapshot(&self, snapshot: LoadedHandoff) -> Result<Option<Index>> {
+        let mut client = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("恢复客户端锁不可用"))?;
+        let current = client
+            .request(Operation::ResumeValidity)?
+            .hint
+            .context("后台未返回恢复有效性")?;
+        if !current.fast_resume {
+            client.hint.fast_resume = false;
+            client.hint.reason = current.reason;
+        }
+        Ok(current.fast_resume.then_some(snapshot.index))
+    }
     pub fn commit_snapshot(
         &self,
         applied_seq: u64,
         ui_state: serde_json::Value,
         full_rebuild: bool,
+        prepared_name_bytes: Option<u64>,
     ) -> Result<SnapshotReceipt> {
         let mut c = self
             .inner
@@ -959,6 +988,7 @@ impl ResumeClient {
             database,
             ui_state,
             full_rebuild,
+            prepared_name_bytes,
         })?
         .receipt
         .context("后台未返回休眠收据")
@@ -1020,50 +1050,67 @@ impl Client {
     }
 }
 
-/// This validates a snapshot candidate only. Root must apply its accumulating
-/// typed journal and publish atomically before describing the results as fresh.
-pub fn load_validated_handoff(
+pub struct LoadedHandoff {
+    index: Index,
+    // Keep Windows deny-write/delete sharing through the validity recheck.
+    _guard: File,
+}
+
+/// Validates on-disk data only. The caller must confirm the handoff after
+/// attaching its journal, then replay and publish before serving results.
+pub fn load_handoff_snapshot(
     client: &ResumeClient,
     options: &ScanOptions,
-) -> Result<Option<Index>> {
-    let mut c = client
-        .inner
-        .lock()
-        .map_err(|_| anyhow::anyhow!("恢复客户端锁不可用"))?;
-    if !c.hint.fast_resume {
-        return Ok(None);
-    }
-    let receipt = c.hint.receipt.as_ref().context("快速恢复缺少快照收据")?;
-    ensure!(
-        receipt.schema == "wanwu.preview-resume.v1"
-            && receipt.fast_resume
-            && receipt.nonce == c.endpoint.nonce
-            && receipt.scope_key == scope_key(options)?
-            && receipt.host
-                == ProcessIdentity {
-                    pid: c.endpoint.host_pid,
-                    created: c.endpoint.host_created
-                },
-        "恢复收据身份或范围无效"
-    );
-    let path = c.data_dir.join("index.db");
-    let (guard, actual) = open_snapshot(&path)?;
-    ensure!(
-        actual == receipt.database,
-        "索引文件与休眠收据不符，必须重新校准"
-    );
-    let index = Index::load(&path).context("休眠索引验证失败")?;
-    drop(guard);
-    let current = c
-        .request(Operation::ResumeValidity)?
-        .hint
-        .context("后台未返回恢复有效性")?;
-    if !current.fast_resume {
-        c.hint.fast_resume = false;
-        c.hint.reason = current.reason;
-        return Ok(None);
-    }
-    Ok(Some(index))
+) -> Result<Option<LoadedHandoff>> {
+    let (path, expected, prepared_name_bytes) = {
+        let c = client
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("恢复客户端锁不可用"))?;
+        if !c.hint.fast_resume {
+            return Ok(None);
+        }
+        let receipt = c.hint.receipt.as_ref().context("快速恢复缺少快照收据")?;
+        ensure!(
+            receipt.schema == "wanwu.preview-resume.v1"
+                && receipt.fast_resume
+                && receipt.nonce == c.endpoint.nonce
+                && receipt.scope_key == scope_key(options)?
+                && receipt.host
+                    == ProcessIdentity {
+                        pid: c.endpoint.host_pid,
+                        created: c.endpoint.host_created
+                    },
+            "恢复收据身份或范围无效"
+        );
+        (
+            c.data_dir.join("index.db"),
+            receipt.database.clone(),
+            receipt.prepared_name_bytes,
+        )
+    };
+    let (mut guard, actual) = open_snapshot(&path)?;
+    ensure!(actual == expected, "索引文件与休眠收据不符，必须重新校准");
+    guard.rewind()?;
+    // A Windows guard opened with read sharing blocks writes and replacement.
+    // Open a separate cursor only while this guard pins the same file identity.
+    let verifier = if cfg!(windows)
+        && prepared_name_bytes.is_some()
+        && expected.bytes >= 64 * 1024 * 1024
+        && let Ok((mut file, second)) = open_snapshot(&path)
+    {
+        ensure!(second == expected, "休眠索引的第二个读取句柄身份不符");
+        file.rewind()?;
+        Some(file)
+    } else {
+        None
+    };
+    let index = Index::load_hibernation(&mut guard, prepared_name_bytes, verifier)
+        .context("休眠索引验证失败")?;
+    Ok(Some(LoadedHandoff {
+        index,
+        _guard: guard,
+    }))
 }
 pub struct RemoteWatcher {
     stop: Arc<AtomicBool>,

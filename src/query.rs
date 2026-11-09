@@ -49,6 +49,25 @@ pub struct SearchResult {
     pub elapsed_ms: f64,
 }
 
+/// A directory predicate that every result of the parsed query must satisfy.
+#[derive(Clone, Debug)]
+pub struct ExactParentScope(Arc<Matcher>);
+
+impl ExactParentScope {
+    pub fn matches(&self, directory: &str) -> bool {
+        self.0.matches_parent(directory)
+    }
+}
+
+/// Conditions that can affect a previously computed search after notification.
+#[derive(Clone, Debug)]
+pub enum SearchRefreshScope {
+    /// Date ranges also depend on the current date or local time zone.
+    Dynamic,
+    AnyParent,
+    ExactParent(ExactParentScope),
+}
+
 /// Fix the worker count for an explicit benchmark-server process before its
 /// first query. GUI callers retain the production pool policy by not calling
 /// this API. Configuration does not create or warm the pool.
@@ -189,6 +208,10 @@ impl Matcher {
                 } => pattern.is_match(haystack, scratch),
                 _ => false,
             }
+    }
+
+    fn matches_parent(&self, directory: &str) -> bool {
+        self.matches(directory.trim_end_matches(['\\', '/']))
     }
 
     fn wildcard(text: &str, sensitive: bool) -> Result<Self> {
@@ -832,7 +855,7 @@ fn prepare_directory_predicates(
                     let parents = index
                         .directories
                         .iter()
-                        .map(|parent| matcher.matches(parent.trim_end_matches(['\\', '/'])))
+                        .map(|parent| matcher.matches_parent(parent))
                         .collect();
                     *budget -= index.directories.len();
                     *term = Term::ParentMatches(parents);
@@ -894,6 +917,25 @@ fn prepare_directory_predicates(
     Ok(())
 }
 
+fn required_parent(expression: &Expr) -> Option<&Matcher> {
+    match expression {
+        Expr::Term(Term::Text(Target::Parent, matcher @ Matcher::Literal { whole: true, .. })) => {
+            Some(matcher)
+        }
+        Expr::And(items) => items.iter().find_map(required_parent),
+        _ => None,
+    }
+}
+
+fn has_modified_predicate(expression: &Expr) -> bool {
+    match expression {
+        Expr::Term(Term::Modified(_)) => true,
+        Expr::And(items) | Expr::Or(items) => items.iter().any(has_modified_predicate),
+        Expr::Not(inner) => has_modified_predicate(inner),
+        _ => false,
+    }
+}
+
 struct Candidate<'a> {
     index: &'a Index,
     names: &'a str,
@@ -936,11 +978,9 @@ impl Candidate<'_> {
                 Term::Text(Target::FullPath, matcher) => {
                     matcher.matches_with_phonetic(self.path(), phonetic_scratch)
                 }
-                Term::Text(Target::Parent, matcher) => matcher.matches(
-                    self.index
-                        .parent_path(self.id)
-                        .trim_end_matches(['\\', '/']),
-                ),
+                Term::Text(Target::Parent, matcher) => {
+                    matcher.matches_parent(self.index.parent_path(self.id))
+                }
                 Term::Extensions(extensions) => entry_name(self.index, self.names, self.id)
                     .rsplit_once('.')
                     .is_some_and(|(_, extension)| {
@@ -1133,6 +1173,34 @@ fn heap_sift_down(heap: &mut [u32], start: usize, compare: &impl Fn(u32, u32) ->
     }
 }
 
+fn parse_expression(index: &Index, text: &str, options: &SearchOptions) -> Result<Expr> {
+    if text.len() > MAX_QUERY_BYTES {
+        bail!("搜索条件过长，最多支持 {MAX_QUERY_BYTES} 字节。");
+    }
+    if index.entries.len() > u32::MAX as usize {
+        bail!("索引条目数量超出当前版本的支持范围。");
+    }
+    if text.trim().is_empty() {
+        Ok(Expr::All)
+    } else if options.regex {
+        Ok(Expr::Term(Term::Text(
+            if options.match_path {
+                Target::FullPath
+            } else {
+                Target::Name
+            },
+            Matcher::Pattern(build_regex(text, options.case_sensitive)?),
+        )))
+    } else {
+        Parser {
+            tokens: lex(text)?,
+            cursor: 0,
+            options,
+        }
+        .parse()
+    }
+}
+
 /// Searches live entries, counts every match, and returns the first `limit`
 /// results in ascending order. `usize::MAX` requests all matching results.
 pub fn search_reference(
@@ -1142,31 +1210,17 @@ pub fn search_reference(
     limit: usize,
 ) -> Result<SearchResult> {
     let started = Instant::now();
-    if text.len() > MAX_QUERY_BYTES {
-        bail!("搜索条件过长，最多支持 {MAX_QUERY_BYTES} 字节。");
-    }
-    if index.entries.len() > u32::MAX as usize {
-        bail!("索引条目数量超出当前版本的支持范围。");
-    }
-    let mut expression = if text.trim().is_empty() {
-        Expr::All
-    } else if options.regex {
-        Expr::Term(Term::Text(
-            if options.match_path {
-                Target::FullPath
-            } else {
-                Target::Name
-            },
-            Matcher::Pattern(build_regex(text, options.case_sensitive)?),
-        ))
-    } else {
-        Parser {
-            tokens: lex(text)?,
-            cursor: 0,
-            options,
-        }
-        .parse()?
-    };
+    let expression = parse_expression(index, text, options)?;
+    search_reference_parsed(index, expression, options, limit, started)
+}
+
+fn search_reference_parsed(
+    index: &Index,
+    mut expression: Expr,
+    options: &SearchOptions,
+    limit: usize,
+    started: Instant,
+) -> Result<SearchResult> {
     // Parent-only conditions depend on the shared directory, not every child.
     // Limit these per-query tables to 16 MiB; oversized expressions safely use
     // the original matcher instead. Regex and wildcard path terms stay general.
@@ -1242,42 +1296,117 @@ pub fn search(
     options: &SearchOptions,
     limit: usize,
 ) -> Result<SearchResult> {
+    search_with_parent_scope(index, text, options, limit).map(|(result, _)| result)
+}
+
+/// Search and return the conservative condition for future live refreshes.
+pub fn search_with_parent_scope(
+    index: &Index,
+    text: &str,
+    options: &SearchOptions,
+    limit: usize,
+) -> Result<(SearchResult, SearchRefreshScope)> {
     // Pool creation is deliberately inside the first request's timing. Nothing
     // is sorted or warmed during database loading or the ready handshake.
-    let parallel_started = Instant::now();
+    let started = Instant::now();
+    let expression = parse_expression(index, text, options)?;
+    let parent = required_parent(&expression);
+    let refresh_scope = if has_modified_predicate(&expression) {
+        SearchRefreshScope::Dynamic
+    } else if let Some(parent) = parent {
+        SearchRefreshScope::ExactParent(ExactParentScope(Arc::new(parent.clone())))
+    } else {
+        SearchRefreshScope::AnyParent
+    };
+    if let Some(parent) = parent
+        && let Some(result) =
+            search_exact_parent(index, &expression, parent, options, limit, started)?
+    {
+        return Ok((result, refresh_scope));
+    }
+    let result = search_general(index, expression, options, limit, started)?;
+    Ok((result, refresh_scope))
+}
+
+fn search_exact_parent(
+    index: &Index,
+    expression: &Expr,
+    matcher: &Matcher,
+    options: &SearchOptions,
+    limit: usize,
+    started: Instant,
+) -> Result<Option<SearchResult>> {
+    // Larger scopes or long incremental tails use the existing parallel scan.
+    const CANDIDATE_LIMIT: usize = 32_768;
+    let sorted = index.sorted_entry_count();
+    if sorted == 0 {
+        return Ok(None);
+    }
+    let tail = sorted..index.entries.len();
+    let Some(mut budget) = CANDIDATE_LIMIT.checked_sub(tail.len()) else {
+        return Ok(None);
+    };
+    let mut ranges = Vec::new();
+    // Match stored directory strings with query semantics, including any
+    // Unicode case aliases. The filesystem's identity rules differ.
+    for (parent, directory) in index.directories.iter().enumerate() {
+        if matcher.matches_parent(directory) {
+            let range = index.parent_range(parent as u32);
+            if !range.is_empty() {
+                let Some(remaining) = budget.checked_sub(range.len()) else {
+                    return Ok(None);
+                };
+                budget = remaining;
+                ranges.push(range);
+            }
+        }
+    }
+    let mut ids = Vec::new();
+    let mut total = 0;
+    let mut scratch = String::new();
+    let mut phonetic_scratch = PhoneticScratch::default();
+    if !(options.files_only && options.folders_only) {
+        // Base ranges are disjoint. The unsorted tail can contain children of
+        // both new and existing parents; all candidates run the full AST.
+        for id in ranges.into_iter().chain(std::iter::once(tail)).flatten() {
+            let Some(mut candidate) = checked_candidate(index, id, options, &mut scratch)? else {
+                continue;
+            };
+            if candidate.matches(expression, &mut phonetic_scratch) {
+                total += 1;
+                if limit != 0 {
+                    ids.push(id as u32);
+                }
+            }
+        }
+    }
+    let compare = |a: &u32, b: &u32| compare_ids(index, index.names.as_str(), *a, *b, options.sort);
+    if ids.len() > limit {
+        ids.select_nth_unstable_by(limit, compare);
+        ids.truncate(limit);
+    }
+    ids.sort_unstable_by(compare);
+    Ok(Some(SearchResult {
+        ids: Arc::new(ids),
+        total,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+fn search_general(
+    index: &Index,
+    mut expression: Expr,
+    options: &SearchOptions,
+    limit: usize,
+    started: Instant,
+) -> Result<SearchResult> {
     if let Some(pool) = crate::parallel::pool(index.entries.len()) {
-        return pool.install(|| search_parallel(index, text, options, limit, parallel_started));
+        return pool.install(|| search_parallel(index, expression, options, limit, started));
     }
     const SPARSE_LIMIT: usize = 4096;
     if options.sort != SortOrder::Name || limit == 0 || index.entries.len() < 8192 {
-        return search_reference(index, text, options, limit);
+        return search_reference_parsed(index, expression, options, limit, started);
     }
-    let started = Instant::now();
-    if text.len() > MAX_QUERY_BYTES {
-        bail!("搜索条件过长，最多支持 {MAX_QUERY_BYTES} 字节。");
-    }
-    if index.entries.len() > u32::MAX as usize {
-        bail!("索引条目数量超出当前版本的支持范围。");
-    }
-    let mut expression = if text.trim().is_empty() {
-        Expr::All
-    } else if options.regex {
-        Expr::Term(Term::Text(
-            if options.match_path {
-                Target::FullPath
-            } else {
-                Target::Name
-            },
-            Matcher::Pattern(build_regex(text, options.case_sensitive)?),
-        ))
-    } else {
-        Parser {
-            tokens: lex(text)?,
-            cursor: 0,
-            options,
-        }
-        .parse()?
-    };
     prepare_directory_predicates(&mut expression, index, &mut (16 * 1024 * 1024))?;
     let names = index.names.as_str();
     let compare = |a, b| compare_name_ids(index, a, b);
@@ -1402,36 +1531,11 @@ pub fn search(
 
 fn search_parallel(
     index: &Index,
-    text: &str,
+    mut expression: Expr,
     options: &SearchOptions,
     limit: usize,
     started: Instant,
 ) -> Result<SearchResult> {
-    if text.len() > MAX_QUERY_BYTES {
-        bail!("搜索条件过长，最多支持 {MAX_QUERY_BYTES} 字节。");
-    }
-    if index.entries.len() > u32::MAX as usize {
-        bail!("索引条目数量超出当前版本的支持范围。");
-    }
-    let mut expression = if text.trim().is_empty() {
-        Expr::All
-    } else if options.regex {
-        Expr::Term(Term::Text(
-            if options.match_path {
-                Target::FullPath
-            } else {
-                Target::Name
-            },
-            Matcher::Pattern(build_regex(text, options.case_sensitive)?),
-        ))
-    } else {
-        Parser {
-            tokens: lex(text)?,
-            cursor: 0,
-            options,
-        }
-        .parse()?
-    };
     prepare_directory_predicates(&mut expression, index, &mut (16 * 1024 * 1024))?;
     if options.files_only && options.folders_only {
         return Ok(SearchResult {
@@ -1675,8 +1779,6 @@ fn parallel_name_order(
         })
         .try_reduce(|| 0usize, |a, b| Ok(a + b));
     let total = total?;
-    let keys = index.name_prefix_keys();
-    let compare = |a, b| compare_name_ids_keyed(index, keys, a, b);
     if total <= 4096 {
         let mut ids = Vec::with_capacity(total.min(cap));
         for (offset, &word) in words.iter().enumerate() {
@@ -1686,10 +1788,17 @@ fn parallel_name_order(
                 bits &= bits - 1;
             }
         }
-        ids.sort_unstable_by(|a, b| compare(*a, *b));
+        // A zero- or one-row result needs no comparisons. Avoid building a
+        // prefix for every indexed name just to display this first result.
+        if ids.len() > 1 {
+            let keys = index.name_prefix_keys();
+            ids.sort_unstable_by(|a, b| compare_name_ids_keyed(index, keys, *a, *b));
+        }
         ids.truncate(cap);
         return Ok((Arc::new(ids), total));
     }
+    let keys = index.name_prefix_keys();
+    let compare = |a, b| compare_name_ids_keyed(index, keys, a, b);
     let order = index.name_order_snapshot()?;
     let matched = |id: u32| {
         words
@@ -1897,6 +2006,139 @@ mod tests {
         assert_eq!(actual.total, expected.total, "{text}/{limit}");
         assert_eq!(actual.ids, expected.ids, "{text}/{limit}");
         actual
+    }
+
+    #[test]
+    fn exact_parent_scope_preserves_unicode_aliases_live_entries_and_sorting() {
+        use crate::engine::Entry;
+
+        fn entry(names: &mut String, name: &str, parent: u32, attributes: u32, size: u64) -> Entry {
+            let name_start = names.len() as u32;
+            names.push_str(name);
+            Entry {
+                name_start,
+                name_len: name.len() as u32,
+                parent,
+                attributes,
+                size,
+                modified: 100 - size,
+            }
+        }
+
+        let mut names = String::new();
+        let filler = entry(&mut names, "filler.txt", 3, 0, 1);
+        let mut entries = vec![filler; 50_017];
+        entries.extend([
+            entry(&mut names, "zeta.txt", 0, 0, 7),
+            entry(&mut names, "Alpha.txt", 1, 0, 21),
+            entry(&mut names, "nested.txt", 2, 0, 11),
+            entry(&mut names, "gone.txt", 0, DELETED, 22),
+            entry(&mut names, "fake.txt", 0, DIRECTORY, 0),
+        ]);
+        let mut index = Index::from_parts(
+            entries,
+            names,
+            [r"C:\Kent", r"c:\Kent\", r"C:\Kent\child", r"D:\other"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            crate::engine::IndexStats {
+                files: 50_020,
+                folders: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let new_alias = index.directories.push(r"C:\KENT").unwrap();
+        index.entries.extend([
+            entry(&mut index.names, "beta.txt", 0, 0, 2),
+            entry(&mut index.names, "new.txt", new_alias, 0, 9),
+            entry(&mut index.names, "unrelated.txt", 3, 0, 8),
+            entry(&mut index.names, "tail-gone.txt", 0, DELETED, 11),
+        ]);
+
+        let text = r"parent:C:/Kent/ file: regex:[.]txt$";
+        let default_options = SearchOptions::default();
+        let expression = parse_expression(&index, text, &default_options).unwrap();
+        let parent = required_parent(&expression).unwrap();
+        assert!(parent.matches_parent(r"c:\Kent\"));
+        assert!(!parent.matches_parent(r"C:\Kent\child"));
+        let direct = search_exact_parent(
+            &index,
+            &expression,
+            parent,
+            &default_options,
+            usize::MAX,
+            Instant::now(),
+        )
+        .unwrap()
+        .expect("a narrow parent uses its contiguous base and incremental tail");
+        assert_eq!(direct.total, 4);
+
+        for sort in [
+            SortOrder::Name,
+            SortOrder::Path,
+            SortOrder::Size,
+            SortOrder::Modified,
+        ] {
+            for limit in [0, 1, 3, usize::MAX] {
+                let result = assert_matches_reference(
+                    &index,
+                    text,
+                    &SearchOptions {
+                        sort,
+                        ..Default::default()
+                    },
+                    limit,
+                );
+                assert_eq!(result.total, 4);
+            }
+        }
+        for (text, scoped, total) in [
+            (r"case:parent:C:\Kent file:", true, 2),
+            (r"parent:C:\Kent <file:|folder:>", true, 5),
+            (r"<parent:C:\Kent|parent:C:\Kent\child>", false, 6),
+            (r"!parent:C:\Kent", false, 50_019),
+        ] {
+            let (actual, scope) =
+                search_with_parent_scope(&index, text, &default_options, 1).unwrap();
+            let reference = search_reference(&index, text, &default_options, 1).unwrap();
+            assert_eq!(actual.total, total, "{text}");
+            assert_eq!(actual.total, reference.total, "{text}");
+            assert_eq!(actual.ids, reference.ids, "{text}");
+            assert_eq!(
+                matches!(scope, SearchRefreshScope::ExactParent(_)),
+                scoped,
+                "{text}"
+            );
+        }
+        let text = r"parent:C:\Kent <!dm:today|size:0>";
+        let (actual, scope) = search_with_parent_scope(&index, text, &default_options, 1).unwrap();
+        let reference = search_reference(&index, text, &default_options, 1).unwrap();
+        assert_eq!(actual.total, reference.total);
+        assert_eq!(actual.ids, reference.ids);
+        assert!(matches!(scope, SearchRefreshScope::Dynamic));
+
+        let text = r"parent:D:\other";
+        let expression = parse_expression(&index, text, &default_options).unwrap();
+        let parent = required_parent(&expression).unwrap();
+        assert!(
+            search_exact_parent(
+                &index,
+                &expression,
+                parent,
+                &default_options,
+                1,
+                Instant::now(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            assert_matches_reference(&index, text, &default_options, 1).total,
+            50_018
+        );
+        assert!(!index.has_name_order());
     }
 
     fn assert_shares_name_base(index: &Index, result: &SearchResult) {

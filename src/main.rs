@@ -3,7 +3,10 @@
 mod bench_server;
 mod header_accessibility;
 mod index_diagnostics;
+mod main_style;
 mod presentation;
+mod result_accessibility;
+mod result_icons;
 mod supervisor;
 mod ui;
 use anyhow::{Context, Result};

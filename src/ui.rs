@@ -2,8 +2,10 @@
 use crate::header_accessibility;
 use crate::{
     config::{AppConfig, autostart_enabled, write_autostart},
-    engine::{self, Index, ScanOptions, ScanProgress},
-    query::{self, SearchOptions, SearchResult, SortOrder},
+    engine::{self, ChangeImpact, Index, ScanOptions, ScanProgress},
+    main_style,
+    query::{self, SearchOptions, SearchRefreshScope, SearchResult, SortOrder},
+    result_icons::ResultIcons,
 };
 use anyhow::{Context, Result, anyhow};
 use std::{
@@ -121,6 +123,20 @@ const CASE: u16 = 1012;
 const MATCH_PATH: u16 = 1013;
 const REGEX: u16 = 1014;
 const FILTER: u16 = 1015;
+const SEARCH_LABEL: u16 = 1102;
+const FILTER_LABEL: u16 = 1103;
+const RESULTS_LABEL: u16 = 1104;
+const KEYBOARD_HINT: u16 = 1105;
+const SC_HIDE_TO_TRAY: usize = 0x1a00;
+const COMMAND_BAND: i32 = 112;
+const ACTION_BAND: i32 = 50;
+const STATUS_BAND: i32 = 50;
+const MAIN_MARGIN: i32 = 20;
+const QUERY_LEFT: i32 = 155;
+const COMMAND_BUTTONS_WIDTH: i32 = 324;
+const SS_RIGHT: u32 = 0x0002;
+const MIN_MAIN_WIDTH: i32 = 800;
+const MIN_MAIN_HEIGHT: i32 = 550;
 
 thread_local! {
     // One latest intent and at most one wake-up; never retain a notification
@@ -150,6 +166,28 @@ static WATCH_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
+
+fn default_main_size(dpi: u32, monitor: HMONITOR) -> (i32, i32) {
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..zeroed()
+        };
+        let (width, height) = if GetMonitorInfoW(monitor, &mut info) != 0 {
+            (
+                info.rcWork.right - info.rcWork.left,
+                info.rcWork.bottom - info.rcWork.top,
+            )
+        } else {
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        };
+        let scale = |size: i32| size * dpi as i32 / 96;
+        (
+            scale(1024).min(width - scale(24)),
+            scale(680).min(height - scale(24)),
+        )
+    }
+}
 unsafe fn text(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
     let mut buf = vec![0u16; len + 1];
@@ -176,11 +214,36 @@ unsafe fn check(hwnd: HWND, value: bool) {
 }
 
 enum UiEvent {
+    Icons(u64, Option<ResultIcons>),
     Progress(ScanProgress),
     Indexed(Result<(), String>, f64),
-    Changed(Result<(), String>),
+    Changed(Result<WatchUpdate, String>),
     WatchFailed(String),
-    Searched(u64, u64, Result<SearchResult, String>),
+    Searched(u64, u64, Result<(SearchResult, SearchRefreshScope), String>),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexCounts {
+    entries: u64,
+    errors: u64,
+}
+impl IndexCounts {
+    fn read(index: &Index) -> Self {
+        Self {
+            entries: index.stats.files + index.stats.folders,
+            errors: index.stats.errors,
+        }
+    }
+}
+struct WatchUpdate {
+    batch_id: u64,
+    // None means the full set of affected parents could not be established.
+    parents: Option<Vec<String>>,
+    counts: IndexCounts,
+}
+struct ResultStatus {
+    prefix: String,
+    suffix: String,
+    counts: Option<IndexCounts>,
 }
 struct SearchTask {
     index: Arc<RwLock<Index>>,
@@ -214,12 +277,16 @@ struct App {
     index_revision: Arc<AtomicU64>,
     displayed_revision: u64,
     ids: Arc<Vec<u32>>,
+    result_accessibility: Option<crate::result_accessibility::ResultAccessibility>,
+    result_icons: Option<ResultIcons>,
+    icon_generation: u64,
     generation: u64,
     presentation_ticket: u64,
     pending_presentation: Option<PendingPresentation>,
     search_epoch: Arc<AtomicU64>,
     search_dirty: bool,
     change_timer_active: bool,
+    result_scope: Option<(u64, SearchRefreshScope)>,
     selection: Option<SelectionAnchor>,
     sort: SortOrder,
     tx: Sender<UiEvent>,
@@ -232,11 +299,15 @@ struct App {
     taskbar_created: u32,
     font: HFONT,
     title_font: HFONT,
+    settings_font: HFONT,
     font_face: &'static str,
     brush: HBRUSH,
     edit_brush: HBRUSH,
     dpi: u32,
+    high_contrast: bool,
     status: String,
+    result_status: Option<ResultStatus>,
+    deferred_index_counts: Option<IndexCounts>,
     exiting: bool,
     watcher: Option<crate::watch::Watcher>,
     remote_watcher: Option<wanwu_search::resume::RemoteWatcher>,
@@ -359,12 +430,16 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             index_revision: Arc::new(AtomicU64::new(0)),
             displayed_revision: 0,
             ids: Arc::new(Vec::new()),
+            result_accessibility: None,
+            result_icons: None,
+            icon_generation: 0,
             generation: 0,
             presentation_ticket: 0,
             pending_presentation: None,
             search_epoch: Arc::new(AtomicU64::new(0)),
             search_dirty: true,
             change_timer_active: false,
+            result_scope: None,
             selection: None,
             sort: SortOrder::Name,
             tx,
@@ -377,11 +452,15 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             font: null_mut(),
             title_font: null_mut(),
+            settings_font: null_mut(),
             font_face,
             brush: CreateSolidBrush(PAPER),
             edit_brush: CreateSolidBrush(WHITE),
             dpi: 96,
+            high_contrast: main_style::high_contrast(),
             status: "正在准备文件索引…".into(),
+            result_status: None,
+            deferred_index_counts: None,
             exiting: false,
             watcher: None,
             remote_watcher: None,
@@ -399,6 +478,10 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             change_journal: Arc::new(Mutex::new(None)),
         }));
         let raw = Box::into_raw(state);
+        let (width, height) = default_main_size(
+            GetDpiForSystem(),
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        );
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             wide(&class).as_ptr(),
@@ -406,8 +489,8 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1100.min(GetSystemMetrics(SM_CXSCREEN) - 60),
-            700.min(GetSystemMetrics(SM_CYSCREEN) - 70),
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -426,6 +509,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 .unwrap_or_else(|| format!("无法创建极搜窗口：{code}"));
             DeleteObject(state.font);
             DeleteObject(state.title_font);
+            DeleteObject(state.settings_font);
             DeleteObject(state.brush);
             DeleteObject(state.edit_brush);
             drop(state);
@@ -471,7 +555,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                                 serde_json::json!({"generation":task.generation,"entries":index.entries().len(),"query":task.text,"read_wait_ms":read_wait.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
                             );
                         }
-                        query::search(&index, &task.text, &task.options, LIMIT)
+                        query::search_with_parent_scope(&index, &task.text, &task.options, LIMIT)
                             .map_err(|e| format!("搜索失败：{e:#}"))
                     }
                     Err(_) => Err("搜索索引锁已损坏，请重建索引。".to_owned()),
@@ -554,6 +638,34 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             }
             let mut app = (*raw).borrow_mut();
             let root = GetAncestor(message.hwnd, GA_ROOT);
+            if root == hwnd && message.message == WM_SYSKEYDOWN && GetKeyState(0x12) < 0 {
+                let action = match message.wParam {
+                    0x53 => Some(SEARCH),
+                    0x52 => Some(REBUILD),
+                    0x4f => Some(SETTINGS),
+                    0x41 => Some(OPEN),
+                    0x44 => Some(FOLDER),
+                    0x59 => Some(COPY),
+                    0x58 => Some(EXIT),
+                    0x43 => Some(CASE),
+                    0x50 => Some(MATCH_PATH),
+                    0x45 => Some(REGEX),
+                    _ => None,
+                };
+                if let Some(id) = action {
+                    if matches!(id, CASE | MATCH_PATH | REGEX) {
+                        // Deliver BN_CLICKED after dropping the window-state borrow.
+                        PostMessageW(GetDlgItem(hwnd, id as i32), BM_CLICK, 0, 0);
+                    } else {
+                        app.act(id);
+                    }
+                    continue;
+                }
+                if message.wParam == 0x46 {
+                    SetFocus(GetDlgItem(hwnd, QUERY as i32));
+                    continue;
+                }
+            }
             if message.message == WM_KEYDOWN && (root == hwnd || root == app.settings) {
                 if root == app.settings && message.wParam as u32 == 0x1B {
                     app.close_settings();
@@ -599,6 +711,10 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                             app.start_index(false);
                             continue;
                         }
+                        0x70 => {
+                            app.act(HELP);
+                            continue;
+                        }
                         0x0D if GetFocus() == GetDlgItem(hwnd, QUERY as i32) => {
                             app.queue_search();
                             continue;
@@ -639,6 +755,17 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             if let Some(worker) = state.scan_thread.take() {
                 let _ = worker.join();
             }
+            let prepared_name_bytes = if state.hibernating && state.had_index {
+                // A finishing query can still hold a read lock. In that case
+                // keep the normal shutdown snapshot instead of waiting for it.
+                state
+                    .index
+                    .try_write()
+                    .ok()
+                    .and_then(|mut index| index.prepare_hibernation().ok())
+            } else {
+                None
+            };
             if state.had_index
                 && let Ok(index) = state.index.read()
             {
@@ -668,6 +795,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                     )
                     .unwrap_or_default(),
                     state.full_rebuild_done.load(Ordering::Acquire),
+                    prepared_name_bytes,
                 )
             {
                 failure = Some(e.context("无法确认可安全恢复的休眠快照"));
@@ -680,6 +808,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         let state = Box::from_raw(raw).into_inner();
         DeleteObject(state.font);
         DeleteObject(state.title_font);
+        DeleteObject(state.settings_font);
         DeleteObject(state.brush);
         DeleteObject(state.edit_brush);
         drop(state);
@@ -694,7 +823,11 @@ impl App {
     unsafe fn child(&self, parent: HWND, class: &str, label: &str, style: u32, id: u16) -> HWND {
         unsafe {
             let hwnd = CreateWindowExW(
-                if class == "EDIT" { WS_EX_CLIENTEDGE } else { 0 },
+                if class == "EDIT" && id != QUERY {
+                    WS_EX_CLIENTEDGE
+                } else {
+                    0
+                },
                 wide(class).as_ptr(),
                 wide(label).as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
@@ -707,76 +840,80 @@ impl App {
                 GetModuleHandleW(null()),
                 null(),
             );
-            SendMessageW(hwnd, WM_SETFONT, self.font as usize, 1);
+            let font = if parent == self.settings {
+                self.settings_font
+            } else {
+                self.font
+            };
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
             hwnd
         }
     }
     unsafe fn fonts(&mut self) {
         unsafe {
-            if !self.font.is_null() {
-                DeleteObject(self.font);
-            }
-            if !self.title_font.is_null() {
-                DeleteObject(self.title_font);
-            }
-            let font_face = wide(self.font_face);
-            self.font = CreateFontW(
-                -(18 * self.dpi as i32 / 96),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                font_face.as_ptr(),
-            );
-            self.title_font = CreateFontW(
-                -(29 * self.dpi as i32 / 96),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                font_face.as_ptr(),
-            );
-            EnumChildWindows(self.hwnd, Some(font_child), self.font as isize);
+            let make = |face: &str, height: i32, weight: i32| {
+                CreateFontW(
+                    -self.scale(height),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32,
+                    DEFAULT_PITCH as u32,
+                    wide(face).as_ptr(),
+                )
+            };
+            let font = make("Microsoft YaHei UI", 16, 400);
+            let title = make("Microsoft YaHei UI", 19, 600);
+            let settings = make(self.font_face, 18, 400);
+            EnumChildWindows(self.hwnd, Some(font_child), font as isize);
             SendMessageW(
-                GetDlgItem(self.hwnd, 1100),
+                GetDlgItem(self.hwnd, RESULTS_LABEL as i32),
                 WM_SETFONT,
-                self.title_font as usize,
+                title as usize,
                 1,
             );
             if !self.settings.is_null() {
-                EnumChildWindows(self.settings, Some(font_child), self.font as isize);
+                EnumChildWindows(self.settings, Some(font_child), settings as isize);
             }
+            DeleteObject(std::mem::replace(&mut self.font, font));
+            DeleteObject(std::mem::replace(&mut self.title_font, title));
+            DeleteObject(std::mem::replace(&mut self.settings_font, settings));
         }
     }
+
+    fn scale(&self, value: i32) -> i32 {
+        value * self.dpi as i32 / 96
+    }
+
+    fn load_result_icons(&mut self) {
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        let generation = self.icon_generation;
+        let dpi = self.dpi;
+        let hwnd = self.hwnd as usize;
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("result-icons".into())
+            .spawn(move || {
+                let icons = ResultIcons::new(dpi);
+                if tx.send(UiEvent::Icons(generation, icons)).is_ok() {
+                    unsafe { PostMessageW(hwnd as HWND, EVENT, 0, 0) };
+                }
+            });
+    }
+
     unsafe fn create_controls(&mut self) -> Result<()> {
         unsafe {
             self.dpi = GetDpiForWindow(self.hwnd).max(96);
             self.fonts();
-            self.child(self.hwnd, "STATIC", PRODUCT, 0, 1100);
-            SendMessageW(
-                GetDlgItem(self.hwnd, 1100),
-                WM_SETFONT,
-                self.title_font as usize,
-                1,
-            );
-            self.child(self.hwnd, "STATIC", "后台分级休眠", 0, 1101);
-            self.child(self.hwnd, "STATIC", "搜索文件或目录(&F)", 0, 1102);
+            main_style::caption(self.hwnd, self.high_contrast);
+            self.child(self.hwnd, "STATIC", "搜索文件或目录", 0, SEARCH_LABEL);
             self.child(
                 self.hwnd,
                 "EDIT",
@@ -793,28 +930,40 @@ impl App {
             self.child(
                 self.hwnd,
                 "BUTTON",
-                "搜索(&S)",
+                "搜索",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 SEARCH,
             );
             self.child(
                 self.hwnd,
                 "BUTTON",
-                "重建索引(&R)",
+                "重建索引",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 REBUILD,
             );
             self.child(
                 self.hwnd,
                 "BUTTON",
-                "设置(&O)",
+                "设置",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 SETTINGS,
             );
+            self.child(self.hwnd, "STATIC", "结果类型", 0, FILTER_LABEL);
+            let filter = self.child(
+                self.hwnd,
+                "COMBOBOX",
+                "结果类型",
+                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+                FILTER,
+            );
+            for label in ["全部", "仅文件", "仅目录"] {
+                SendMessageW(filter, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+            }
+            SendMessageW(filter, CB_SETCURSEL, 0, 0);
             for (id, label, value) in [
-                (CASE, "区分大小写(&C)", self.config.case_sensitive),
-                (MATCH_PATH, "匹配完整路径(&P)", self.config.match_path),
-                (REGEX, "正则表达式(&E)", self.config.regex),
+                (CASE, "区分大小写", self.config.case_sensitive),
+                (MATCH_PATH, "匹配完整路径", self.config.match_path),
+                (REGEX, "正则表达式", self.config.regex),
             ] {
                 check(
                     self.child(
@@ -827,35 +976,35 @@ impl App {
                     value,
                 );
             }
-            self.child(self.hwnd, "STATIC", "结果类型", 0, 1103);
-            let filter = self.child(
+            self.child(
                 self.hwnd,
-                "COMBOBOX",
-                "结果类型",
-                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-                FILTER,
+                "BUTTON",
+                "帮助",
+                WS_TABSTOP | BS_PUSHBUTTON as u32,
+                HELP,
             );
-            for label in ["全部", "仅文件", "仅目录"] {
-                SendMessageW(filter, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
-            }
-            SendMessageW(filter, CB_SETCURSEL, 0, 0);
-            self.child(self.hwnd, "STATIC", "搜索结果", 0, 1104);
+            let heading = self.child(self.hwnd, "STATIC", "搜索结果", 0, RESULTS_LABEL);
+            SendMessageW(heading, WM_SETFONT, self.title_font as usize, 1);
             let list = self.child(
                 self.hwnd,
                 "SysListView32",
                 "搜索结果",
-                WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                WS_TABSTOP
+                    | WS_BORDER
+                    | LVS_REPORT
+                    | LVS_OWNERDATA
+                    | LVS_SINGLESEL
+                    | LVS_SHOWSELALWAYS
+                    | LVS_SHAREIMAGELISTS,
                 RESULTS,
             );
             SendMessageW(
                 list,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 0,
-                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES) as isize,
             );
-            SendMessageW(list, LVM_SETBKCOLOR, 0, PAPER as isize);
-            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, PAPER as isize);
-            SendMessageW(list, LVM_SETTEXTCOLOR, 0, INK as isize);
+            self.result_colors(list);
             for (i, label) in ["名称", "所在目录", "大小", "修改时间（UTC）"]
                 .iter()
                 .enumerate()
@@ -878,6 +1027,11 @@ impl App {
             let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
             header_accessibility::install(header, self.hwnd, HEADER_SORT)
                 .context("无法建立列标题的可操作无障碍入口")?;
+            self.result_accessibility = Some(crate::result_accessibility::install(
+                list,
+                self.index.clone(),
+                self.index_revision.clone(),
+            )?);
             self.update_sort_presentation(0)
                 .context("无法初始化列标题的排序状态")?;
             if TRACE_FILE.get().is_some() {
@@ -901,12 +1055,11 @@ impl App {
                     serde_json::json!({"list_hwnd":list as usize,"header_hwnd":header as usize,"header_parent_hwnd":GetParent(header) as usize,"header_control_id":GetDlgCtrlID(header),"list_installed":list_installed,"header_installed":header_installed}),
                 );
             }
-            self.child(self.hwnd, "STATIC", &self.status, 0, STATUS);
             for (id, label) in [
-                (OPEN, "打开(&A)"),
-                (FOLDER, "打开所在目录(&D)"),
-                (COPY, "复制完整路径(&Y)"),
-                (EXIT, "退出(&X)"),
+                (OPEN, "打开"),
+                (FOLDER, "打开所在目录"),
+                (COPY, "复制完整路径"),
+                (EXIT, "退出"),
             ] {
                 self.child(
                     self.hwnd,
@@ -916,40 +1069,17 @@ impl App {
                     id,
                 );
             }
-            let menu = CreateMenu();
-            let file = CreatePopupMenu();
-            let window = CreatePopupMenu();
-            let help = CreatePopupMenu();
+            self.child(self.hwnd, "STATIC", &self.status, 0, STATUS);
+            self.child(self.hwnd, "STATIC", "Ctrl+F 搜索", SS_RIGHT, KEYBOARD_HINT);
+            let system_menu = GetSystemMenu(self.hwnd, 0);
+            AppendMenuW(system_menu, MF_SEPARATOR, 0, null());
             AppendMenuW(
-                file,
+                system_menu,
                 MF_STRING,
-                SETTINGS as usize,
-                wide("设置(&O)\tCtrl+,").as_ptr(),
-            );
-            AppendMenuW(
-                file,
-                MF_STRING,
-                REBUILD as usize,
-                wide("重建索引(&R)\tF5").as_ptr(),
-            );
-            AppendMenuW(file, MF_SEPARATOR, 0, null());
-            AppendMenuW(file, MF_STRING, EXIT as usize, wide("退出(&X)").as_ptr());
-            AppendMenuW(
-                window,
-                MF_STRING,
-                HIDE as usize,
+                SC_HIDE_TO_TRAY,
                 wide("隐藏到托盘(&H)").as_ptr(),
             );
-            AppendMenuW(
-                help,
-                MF_STRING,
-                HELP as usize,
-                wide("使用说明与关于(&A)").as_ptr(),
-            );
-            AppendMenuW(menu, MF_POPUP, file as usize, wide("文件(&F)").as_ptr());
-            AppendMenuW(menu, MF_POPUP, window as usize, wide("窗口(&W)").as_ptr());
-            AppendMenuW(menu, MF_POPUP, help as usize, wide("帮助(&H)").as_ptr());
-            SetMenu(self.hwnd, menu);
+            self.load_result_icons();
             self.add_tray();
             self.layout();
             if std::env::args().any(|arg| arg == "--verify-presentation")
@@ -1044,7 +1174,7 @@ impl App {
     unsafe fn verify_presentation(&self) -> Result<()> {
         unsafe {
             let mut samples = Vec::new();
-            for id in [QUERY, RESULTS, STATUS, 1100] {
+            for id in [QUERY, RESULTS, STATUS, RESULTS_LABEL] {
                 let control = GetDlgItem(self.hwnd, id as i32);
                 let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
                 if font.is_null() {
@@ -1100,62 +1230,175 @@ impl App {
     }
     unsafe fn layout(&self) {
         unsafe {
-            let mut rect: RECT = zeroed();
-            GetClientRect(self.hwnd, &mut rect);
-            let scale = self.dpi as i32;
-            let p = |v: i32| v * scale / 96;
-            let width = rect.right;
-            let height = rect.bottom;
-            let right = width - p(20);
-            let move_to = |id: u16, x: i32, y: i32, w: i32, h: i32| {
-                MoveWindow(
-                    GetDlgItem(self.hwnd, id as i32),
-                    x,
-                    y,
-                    w.max(1),
-                    h.max(1),
-                    1,
-                );
-            };
-            move_to(1100, p(20), p(14), p(260), p(38));
-            move_to(1101, p(290), p(25), (right - p(290)).max(p(250)), p(25));
-            move_to(1102, p(20), p(66), p(210), p(26));
-            move_to(QUERY, p(20), p(96), (width - p(365)).max(p(220)), p(36));
-            move_to(SEARCH, width - p(330), p(96), p(82), p(36));
-            move_to(REBUILD, width - p(240), p(96), p(126), p(36));
-            move_to(SETTINGS, width - p(106), p(96), p(86), p(36));
-            move_to(CASE, p(20), p(144), p(158), p(28));
-            move_to(MATCH_PATH, p(182), p(144), p(172), p(28));
-            move_to(REGEX, p(358), p(144), p(158), p(28));
-            move_to(1103, width - p(275), p(148), p(80), p(26));
-            move_to(FILTER, width - p(190), p(142), p(170), p(220));
-            move_to(1104, p(20), p(176), width - p(40), p(24));
-            move_to(RESULTS, p(20), p(208), width - p(40), height - p(314));
-            move_to(STATUS, p(20), height - p(98), width - p(40), p(42));
-            move_to(OPEN, p(20), height - p(48), p(98), p(32));
-            move_to(FOLDER, p(126), height - p(48), p(158), p(32));
-            move_to(COPY, p(292), height - p(48), p(166), p(32));
-            move_to(EXIT, width - p(110), height - p(48), p(90), p(32));
-            let available = (width - p(45)).max(500);
-            for (i, w) in [
-                available * 26 / 100,
-                available * 43 / 100,
-                available * 11 / 100,
-                available * 20 / 100,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                SendMessageW(
-                    GetDlgItem(self.hwnd, RESULTS as i32),
-                    LVM_SETCOLUMNWIDTH,
-                    i,
-                    w as isize,
-                );
+            let mut client: RECT = zeroed();
+            GetClientRect(self.hwnd, &mut client);
+            if client.right <= self.scale(500) || client.bottom <= self.scale(300) {
+                return;
             }
+            let p = |value| self.scale(value);
+            let width = client.right;
+            let height = client.bottom;
+            let margin = p(MAIN_MARGIN);
+            let buttons = width - p(COMMAND_BUTTONS_WIDTH);
+            let actions = height - p(ACTION_BAND + STATUS_BAND);
+            let status = height - p(STATUS_BAND);
+            let move_to = |id: u16, x, y, w: i32, h: i32| {
+                MoveWindow(GetDlgItem(self.hwnd, id as i32), x, y, w, h, 0);
+            };
+            move_to(SEARCH_LABEL, margin, p(26), p(130), p(24));
+            move_to(
+                QUERY,
+                p(QUERY_LEFT + 7),
+                p(26),
+                buttons - p(QUERY_LEFT + 22),
+                p(24),
+            );
+            move_to(SEARCH, buttons, p(16), p(96), p(38));
+            move_to(REBUILD, buttons + p(106), p(16), p(110), p(38));
+            move_to(SETTINGS, buttons + p(226), p(16), p(78), p(38));
+
+            move_to(FILTER_LABEL, margin, p(75), p(69), p(23));
+            move_to(FILTER, p(91), p(68), p(154), p(210));
+            move_to(CASE, p(270), p(68), p(119), p(31));
+            move_to(MATCH_PATH, p(402), p(68), p(137), p(31));
+            move_to(REGEX, p(552), p(68), p(122), p(31));
+            move_to(HELP, width - p(83), p(68), p(63), p(31));
+
+            move_to(
+                RESULTS_LABEL,
+                margin,
+                p(COMMAND_BAND + 10),
+                width - 2 * margin,
+                p(29),
+            );
+            let table_top = p(COMMAND_BAND + 46);
+            let table_width = width - 2 * margin;
+            move_to(
+                RESULTS,
+                margin,
+                table_top,
+                table_width,
+                actions - table_top - p(12),
+            );
+            let list = GetDlgItem(self.hwnd, RESULTS as i32);
+            let available = table_width - p(20);
+            let name = available * 29 / 100;
+            let size = p(96).max(available * 14 / 100);
+            let modified = p(181).max(available * 24 / 100);
+            for (column, column_width) in [name, available - name - size - modified, size, modified]
+                .into_iter()
+                .enumerate()
+            {
+                SendMessageW(list, LVM_SETCOLUMNWIDTH, column, column_width as isize);
+            }
+
+            move_to(OPEN, margin, actions + p(8), p(95), p(34));
+            move_to(FOLDER, p(125), actions + p(8), p(155), p(34));
+            move_to(COPY, p(290), actions + p(8), p(155), p(34));
+            move_to(EXIT, width - p(98), actions + p(8), p(78), p(34));
+            move_to(STATUS, margin, status + p(4), width - p(159), p(44));
+            move_to(KEYBOARD_HINT, width - p(139), status + p(13), p(119), p(24));
+            // Painting the owner-data list inline can reenter WM_NOTIFY while
+            // this layout holds App. Invalidate all children for the next turn.
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
     }
+
+    unsafe fn result_colors(&self, list: HWND) {
+        unsafe {
+            let (background, foreground) = if self.high_contrast {
+                SetWindowTheme(list, null(), null());
+                (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
+            } else {
+                SetWindowTheme(list, wide("Explorer").as_ptr(), null());
+                (main_style::WHITE, main_style::TEXT)
+            };
+            SendMessageW(list, LVM_SETBKCOLOR, 0, background as isize);
+            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, background as isize);
+            SendMessageW(list, LVM_SETTEXTCOLOR, 0, foreground as isize);
+        }
+    }
+
+    fn query_frame(&self, width: i32) -> RECT {
+        RECT {
+            left: self.scale(QUERY_LEFT),
+            top: self.scale(16),
+            right: width - self.scale(COMMAND_BUTTONS_WIDTH + 10),
+            bottom: self.scale(54),
+        }
+    }
+
+    unsafe fn paint_main_background(&self, dc: HDC) {
+        unsafe {
+            let mut client: RECT = zeroed();
+            GetClientRect(self.hwnd, &mut client);
+            if self.high_contrast {
+                FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
+            } else {
+                main_style::fill(dc, client, main_style::WHITE);
+                let commands = RECT {
+                    bottom: self.scale(COMMAND_BAND),
+                    ..client
+                };
+                let actions = RECT {
+                    top: client.bottom - self.scale(ACTION_BAND + STATUS_BAND),
+                    ..client
+                };
+                main_style::fill(dc, commands, main_style::TOP);
+                main_style::fill(dc, actions, main_style::BOTTOM);
+                for y in [
+                    commands.bottom,
+                    actions.top,
+                    client.bottom - self.scale(STATUS_BAND),
+                ] {
+                    main_style::fill(
+                        dc,
+                        RECT {
+                            top: y,
+                            bottom: y + 1,
+                            ..client
+                        },
+                        main_style::LINE,
+                    );
+                }
+            }
+            let frame = self.query_frame(client.right);
+            let focused = GetFocus() == GetDlgItem(self.hwnd, QUERY as i32);
+            let (border, inner) = if self.high_contrast {
+                (
+                    GetSysColor(if focused {
+                        COLOR_HIGHLIGHT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }),
+                    GetSysColor(COLOR_WINDOW),
+                )
+            } else {
+                (
+                    if focused {
+                        main_style::BLUE
+                    } else {
+                        main_style::LINE
+                    },
+                    main_style::WHITE,
+                )
+            };
+            main_style::fill(dc, frame, border);
+            let stroke = if focused { self.scale(2).max(1) } else { 1 };
+            let mut inner_rect = frame;
+            InflateRect(&mut inner_rect, -stroke, -stroke);
+            main_style::fill(dc, inner_rect, inner);
+        }
+    }
+
     unsafe fn notice(&mut self, mut value: String) {
+        self.result_status = None;
+        self.deferred_index_counts = None;
         if let Some(error) = &self.search_settings_error
             && !value.contains(error)
         {
@@ -1165,6 +1408,37 @@ impl App {
         self.status = value;
         unsafe {
             set_text(GetDlgItem(self.hwnd, STATUS as i32), &self.status);
+        }
+    }
+    unsafe fn show_result_status(&mut self, status: ResultStatus) {
+        let index = status.counts.map_or_else(
+            || "索引状态正在更新".to_owned(),
+            |counts| {
+                format!(
+                    "索引 {} 项 · 累计读取失败 {} 次",
+                    counts.entries, counts.errors
+                )
+            },
+        );
+        unsafe {
+            self.notice(format!("{}{}{}", status.prefix, index, status.suffix));
+        }
+        self.result_status = Some(status);
+    }
+    unsafe fn update_index_counts(&mut self, counts: IndexCounts) {
+        let Some(status) = &self.result_status else {
+            return;
+        };
+        if self.pending_presentation.is_some() {
+            // Keep the active result/status paint ticket coherent. The newest
+            // count is published once that ticket has been drawn.
+            self.deferred_index_counts = Some(counts);
+        } else if status.counts != Some(counts) {
+            let mut status = self.result_status.take().expect("搜索状态已核验");
+            status.counts = Some(counts);
+            unsafe {
+                self.show_result_status(status);
+            }
         }
     }
     unsafe fn capture_session(&self) -> crate::supervisor::UiSession {
@@ -1222,13 +1496,22 @@ impl App {
                     path: PathBuf::from(std::ffi::OsString::from_wide(&p)),
                 });
                 if session.rect[2] > 300 && session.rect[3] > 200 {
+                    let [x, y, width, height] = session.rect;
+                    let (width, height) = if width < self.scale(MIN_MAIN_WIDTH)
+                        || height < self.scale(MIN_MAIN_HEIGHT)
+                    {
+                        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+                        default_main_size(self.dpi, monitor)
+                    } else {
+                        (width, height)
+                    };
                     SetWindowPos(
                         self.hwnd,
                         null_mut(),
-                        session.rect[0],
-                        session.rect[1],
-                        session.rect[2],
-                        session.rect[3],
+                        x,
+                        y,
+                        width,
+                        height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
@@ -1286,9 +1569,7 @@ impl App {
         if let Ok(mut journal) = self.change_journal.lock() {
             *journal = Some(Vec::new());
         }
-        unsafe {
-            self.start_watch();
-        }
+        let (watch_ready, watch_started) = mpsc::channel();
         let options = self.scan_options();
         let data_dir = self.config_dir.clone();
         let path = self.config_dir.join("index.db");
@@ -1313,11 +1594,34 @@ impl App {
             let started = Instant::now();
             let progress = |progress| post(UiEvent::Progress(progress));
             let tracing = TRACE_FILE.get().is_some();
+            let handoff_clock = (tracing && load).then(Instant::now);
+            let snapshot = if load {
+                wanwu_search::resume::load_handoff_snapshot(&resume_client, &options)
+            } else {
+                Ok(None)
+            };
+            let handoff_ms = handoff_clock.map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
+            let watch_clock = tracing.then(Instant::now);
+            // Disk parsing can run while the watcher and protected metadata
+            // helper start. Replay and fallback still need both set up first.
+            if watch_started.recv().is_err() {
+                return;
+            }
+            if let Some(clock) = watch_clock {
+                unsafe {
+                    trace_note(
+                        target as HWND,
+                        "initial_watch_setup_wait",
+                        serde_json::json!({"elapsed_ms":clock.elapsed().as_secs_f64()*1000.0}),
+                    );
+                }
+            }
             let resumed = if load {
-                let handoff_clock = tracing.then(Instant::now);
-                let handoff =
-                    wanwu_search::resume::load_validated_handoff(&resume_client, &options);
-                if let Some(clock) = handoff_clock {
+                let handoff = snapshot.and_then(|snapshot| match snapshot {
+                    Some(snapshot) => resume_client.confirm_loaded_snapshot(snapshot),
+                    None => Ok(None),
+                });
+                if let Some(elapsed_ms) = handoff_ms {
                     let outcome = match &handoff {
                         Ok(Some(_)) => "validated",
                         Ok(None) => "unavailable",
@@ -1327,7 +1631,7 @@ impl App {
                         trace_note(
                             target as HWND,
                             "initial_index_handoff_load",
-                            serde_json::json!({"elapsed_ms":clock.elapsed().as_secs_f64()*1000.0,"outcome":outcome}),
+                            serde_json::json!({"elapsed_ms":elapsed_ms,"outcome":outcome}),
                         );
                     }
                 }
@@ -1533,6 +1837,18 @@ impl App {
             }
             post(UiEvent::Indexed(result, started.elapsed().as_secs_f64()));
         }));
+        let watch_clock = TRACE_FILE.get().is_some().then(Instant::now);
+        unsafe {
+            self.start_watch();
+            if let Some(clock) = watch_clock {
+                trace_note(
+                    self.hwnd,
+                    "initial_watch_setup",
+                    serde_json::json!({"elapsed_ms":clock.elapsed().as_secs_f64()*1000.0}),
+                );
+            }
+        }
+        let _ = watch_ready.send(());
     }
     unsafe fn queue_search(&mut self) {
         self.pending_presentation = None;
@@ -1661,15 +1977,34 @@ impl App {
         let Some(anchor) = self.selection.as_ref() else {
             return;
         };
+        let _operation = crate::supervisor::track_operation(
+            crate::supervisor::WorkerOperation::RestoreSelection,
+        );
         let position = if anchor.revision == self.displayed_revision {
             self.ids.iter().position(|id| *id == anchor.entry_id)
         } else {
             let Ok(index) = self.index.try_read() else {
                 return;
             };
-            self.ids
-                .iter()
-                .position(|id| index.full_path(*id as usize) == anchor.path)
+            if self.displayed_revision != self.index_revision.load(Ordering::Acquire) {
+                return;
+            }
+            let anchor_id = anchor.entry_id as usize;
+            if index
+                .entries()
+                .get(anchor_id)
+                .is_some_and(|entry| entry.attributes & 0x80000000 == 0)
+                && index.full_path(anchor_id) == anchor.path
+            {
+                self.ids.iter().position(|id| *id == anchor.entry_id)
+            } else {
+                let name = anchor.path.file_name();
+                self.ids.iter().position(|&id| {
+                    let id = id as usize;
+                    let entry_name = std::ffi::OsStr::new(index.name(id));
+                    name.is_none_or(|name| name == entry_name) && index.full_path(id) == anchor.path
+                })
+            }
         };
         unsafe {
             let list = GetDlgItem(self.hwnd, RESULTS as i32);
@@ -1691,8 +2026,14 @@ impl App {
                 );
                 SendMessageW(list, LVM_SETSELECTIONMARK, 0, row as isize);
                 SendMessageW(list, LVM_ENSUREVISIBLE, row, 0);
-                if let Ok(index) = self.index.try_read() {
-                    let entry_id = self.ids[row];
+                let entry_id = self.ids[row];
+                if let Ok(index) = self.index.try_read()
+                    && self.displayed_revision == self.index_revision.load(Ordering::Acquire)
+                    && index
+                        .entries()
+                        .get(entry_id as usize)
+                        .is_some_and(|entry| entry.attributes & 0x80000000 == 0)
+                {
                     self.selection = Some(SelectionAnchor {
                         entry_id,
                         revision: self.displayed_revision,
@@ -1829,7 +2170,7 @@ impl App {
                     let refresh_clock = tracing.then(Instant::now);
                     let before = index.stats.errors;
                     let updated = index
-                        .refresh_changes(&paths, &options)
+                        .refresh_changes_with_impact(&paths, &options)
                         .map_err(|e| format!("更新文件变化失败：{e:#}"));
                     if tracing {
                         unsafe { trace_note(target as HWND, "watch_refresh_finished", serde_json::json!({"batch_id":batch_id,"refresh_ms":refresh_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":updated.is_ok(),"errors_before":before,"errors_after":index.stats.errors})); }
@@ -1844,7 +2185,17 @@ impl App {
                         )
                         .map_err(|e| format!("保存索引诊断失败：{e:#}"))?;
                     }
-                    updated
+                    updated.map(|impact| WatchUpdate {
+                        batch_id,
+                        parents: match impact {
+                            ChangeImpact::Parents(parents) => parents
+                                .into_iter()
+                                .map(|parent| index.directory_path(parent).map(str::to_owned))
+                                .collect(),
+                            ChangeImpact::Unknown => None,
+                        },
+                        counts: IndexCounts::read(&index),
+                    })
                 });
             if tracing {
                 unsafe {
@@ -1873,6 +2224,12 @@ impl App {
     unsafe fn events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                UiEvent::Icons(generation, Some(icons)) if generation == self.icon_generation => unsafe {
+                    let list = GetDlgItem(self.hwnd, RESULTS as i32);
+                    SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons.handle());
+                    self.result_icons = Some(icons);
+                },
+                UiEvent::Icons(_, _) => {}
                 UiEvent::Progress(p) => unsafe {
                     self.notice(format!(
                         "正在扫描：文件 {} · 目录 {} · 读取失败 {} 次\n{}",
@@ -1900,6 +2257,9 @@ impl App {
                             }
                             self.had_index = true;
                             self.ids = Arc::new(Vec::new());
+                            if let Some(accessibility) = &self.result_accessibility {
+                                accessibility.publish(self.ids.clone(), self.displayed_revision);
+                            }
                             unsafe {
                                 SendMessageW(
                                     GetDlgItem(self.hwnd, RESULTS as i32),
@@ -1917,9 +2277,37 @@ impl App {
                     }
                 }
                 UiEvent::Changed(result) => match result {
-                    Ok(()) => unsafe {
-                        self.schedule_refresh();
-                    },
+                    Ok(update) => {
+                        let skip = self.index_ready
+                            && update.parents.as_ref().is_some_and(|parents| {
+                                self.result_scope
+                                    .as_ref()
+                                    .is_some_and(|(generation, scope)| {
+                                        *generation == self.generation
+                                            && match scope {
+                                                SearchRefreshScope::Dynamic => false,
+                                                SearchRefreshScope::AnyParent => parents.is_empty(),
+                                                SearchRefreshScope::ExactParent(scope) => parents
+                                                    .iter()
+                                                    .all(|parent| !scope.matches(parent)),
+                                            }
+                                    })
+                            });
+                        unsafe {
+                            if TRACE_FILE.get().is_some() {
+                                trace_note(
+                                    self.hwnd,
+                                    "watch_search_refresh",
+                                    serde_json::json!({"batch_id":update.batch_id,"scheduled":!skip,"affected_parents":update.parents.as_ref().map(Vec::len)}),
+                                );
+                            }
+                            if skip {
+                                self.update_index_counts(update.counts);
+                            } else {
+                                self.schedule_refresh();
+                            }
+                        }
+                    }
                     Err(e) => unsafe {
                         self.index_ready = false;
                         self.notice(e);
@@ -1950,9 +2338,16 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok(result) => {
+                        Ok((result, scope)) => {
+                            let _operation = crate::supervisor::track_operation(
+                                crate::supervisor::WorkerOperation::ApplyResults,
+                            );
                             self.displayed_revision = revision;
+                            self.result_scope = Some((generation, scope));
                             self.ids = result.ids;
+                            if let Some(accessibility) = &self.result_accessibility {
+                                accessibility.publish(self.ids.clone(), revision);
+                            }
                             unsafe {
                                 SendMessageW(
                                     GetDlgItem(self.hwnd, RESULTS as i32),
@@ -1993,17 +2388,11 @@ impl App {
                             } else {
                                 ""
                             };
-                            let index_status = self
+                            let index_counts = self
                                 .index
                                 .try_read()
-                                .map(|index| {
-                                    format!(
-                                        "索引 {} 项 · 累计读取失败 {} 次",
-                                        index.stats.files + index.stats.folders,
-                                        index.stats.errors
-                                    )
-                                })
-                                .unwrap_or_else(|_| "索引状态正在更新".to_owned());
+                                .ok()
+                                .map(|index| IndexCounts::read(&index));
                             let warning = self
                                 .watch_error
                                 .as_ref()
@@ -2016,15 +2405,14 @@ impl App {
                                 ""
                             };
                             unsafe {
-                                self.notice(format!(
-                                    "找到 {} 项 · 搜索 {:.2} 毫秒 · {}{}{}{}",
-                                    result.total,
-                                    result.elapsed_ms,
-                                    index_status,
-                                    scanning,
-                                    warning,
-                                    selection_warning
-                                ));
+                                self.show_result_status(ResultStatus {
+                                    prefix: format!(
+                                        "找到 {} 项 · 搜索 {:.2} 毫秒 · ",
+                                        result.total, result.elapsed_ms
+                                    ),
+                                    suffix: format!("{scanning}{warning}{selection_warning}"),
+                                    counts: index_counts,
+                                });
                             }
                             self.presentation_ticket = self.presentation_ticket.wrapping_add(1);
                             let trace_details = if TRACE_FILE.get().is_some() {
@@ -2897,6 +3285,8 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
         // can reenter window_proc and obtain real cell values normally.
         let list = GetDlgItem(hwnd, RESULTS as i32);
         let status = GetDlgItem(hwnd, STATUS as i32);
+        let _operation =
+            crate::supervisor::track_operation(crate::supervisor::WorkerOperation::DrawResult);
         let completion = crate::presentation::redraw(
             hwnd,
             list,
@@ -2949,6 +3339,9 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
         }
         let current_ids_ptr = Arc::as_ptr(&app.ids) as usize;
         app.pending_presentation = None;
+        if let Some(counts) = app.deferred_index_counts.take() {
+            app.update_index_counts(counts);
+        }
         drop(app);
         if let Some(mut details) = ticket.trace_details
             && let Ok(mut render) = serde_json::to_value(completion)
@@ -2999,6 +3392,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         if message == PRESENTATION_FENCE || (message == WM_TIMER && w == PRESENTATION_RETRY) {
             // No external message carries a pointer, generation or data to use.
             return complete_presentation(hwnd, ptr);
+        }
+        if message == WM_COMMAND
+            && (w & 0xffff) as u16 == QUERY
+            && matches!((w >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS)
+        {
+            let mut rect: RECT = zeroed();
+            GetWindowRect(l as HWND, &mut rect);
+            MapWindowPoints(null_mut(), hwnd, (&mut rect as *mut RECT).cast(), 2);
+            let inset = (GetDpiForWindow(hwnd) / 4) as i32;
+            InflateRect(&mut rect, inset, inset);
+            InvalidateRect(hwnd, &rect, 1);
         }
         let Ok(mut app) = (*ptr).try_borrow_mut() else {
             if message == WM_NOTIFY {
@@ -3051,8 +3455,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
-                    x: 800 * app.dpi as i32 / 96,
-                    y: 550 * app.dpi as i32 / 96,
+                    x: app.scale(MIN_MAIN_WIDTH),
+                    y: app.scale(MIN_MAIN_HEIGHT),
                 };
                 0
             }
@@ -3070,7 +3474,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 );
                 app.fonts();
                 app.layout();
+                app.load_result_icons();
                 0
+            }
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                app.high_contrast = main_style::high_contrast();
+                main_style::caption(hwnd, app.high_contrast);
+                app.result_colors(GetDlgItem(hwnd, RESULTS as i32));
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+                default_window_proc(app, hwnd, message, w, l)
+            }
+            WM_SYSCOMMAND if w & 0xfff0 == SC_HIDE_TO_TRAY => {
+                app.act(HIDE);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let mut client: RECT = zeroed();
+                GetClientRect(hwnd, &mut client);
+                let point = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                if PtInRect(&app.query_frame(client.right), point) != 0 {
+                    SetFocus(GetDlgItem(hwnd, QUERY as i32));
+                    return 0;
+                }
+                default_window_proc(app, hwnd, message, w, l)
             }
             WM_COMMAND => {
                 let id = (w & 0xffff) as u16;
@@ -3144,8 +3578,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 }
                 0
             }
-            WM_NOTIFY => {
+            WM_NOTIFY if l != 0 => {
                 let header = &*(l as *const NMHDR);
+                if header.code == NM_CUSTOMDRAW && !app.high_contrast {
+                    use main_style::Button;
+                    let style = match header.idFrom as u16 {
+                        SEARCH => Some(Button::Primary),
+                        OPEN => Some(Button::Outline),
+                        REBUILD | SETTINGS | FOLDER | COPY | EXIT => Some(Button::Secondary),
+                        HELP => Some(Button::Link),
+                        _ => None,
+                    };
+                    if let Some(style) = style {
+                        let draw = &*(l as *const NMCUSTOMDRAW);
+                        if draw.dwDrawStage == CDDS_PREPAINT && draw.uItemState & CDIS_DISABLED == 0
+                        {
+                            main_style::draw_button(draw, style, app.font, app.dpi);
+                            return CDRF_SKIPDEFAULT as LRESULT;
+                        }
+                        return CDRF_DODEFAULT as LRESULT;
+                    }
+                }
                 if header.idFrom == RESULTS as usize {
                     match header.code {
                         LVN_ITEMCHANGED => {
@@ -3157,41 +3610,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         }
                         LVN_GETDISPINFOW => {
                             let info = &mut *(l as *mut NMLVDISPINFOW);
-                            if info.item.mask & LVIF_TEXT != 0
+                            let text_requested = info.item.mask & LVIF_TEXT != 0
                                 && !info.item.pszText.is_null()
-                                && info.item.cchTextMax > 0
+                                && info.item.cchTextMax > 0;
+                            let icon_requested = info.item.mask & LVIF_IMAGE != 0
+                                && info.item.iSubItem == 0
+                                && app.result_icons.is_some();
+                            let row = info.item.iItem as usize;
+                            let mut value = None;
+                            if info.item.mask & LVIF_IMAGE != 0 {
+                                info.item.iImage = I_IMAGENONE;
+                            }
+                            if (text_requested || icon_requested)
+                                && let Some(&id) = app.ids.get(row)
+                                && let Ok(index) = app.index.try_read()
+                                && app.displayed_revision
+                                    == app.index_revision.load(Ordering::Acquire)
                             {
-                                let row = info.item.iItem as usize;
-                                let mut supplied = false;
-                                let value = app
-                                    .ids
-                                    .get(row)
-                                    .and_then(|id| {
-                                        let index = app.index.try_read().ok()?;
-                                        if app.displayed_revision
-                                            != app.index_revision.load(Ordering::Acquire)
-                                        {
-                                            return None;
-                                        }
-                                        let id = *id as usize;
-                                        let entry = index.entries().get(id)?;
-                                        supplied = entry.attributes & 0x80000000 == 0
-                                            && (0..4).contains(&info.item.iSubItem);
-                                        Some(match info.item.iSubItem {
-                                            0 => index.name(id).to_owned(),
-                                            1 => index.parent_path(id).to_owned(),
-                                            2 => {
-                                                if entry.attributes & 0x10 != 0 {
-                                                    "目录".into()
-                                                } else {
-                                                    format_size(entry.size)
-                                                }
-                                            }
-                                            3 => format_utc(entry.modified),
-                                            _ => String::new(),
-                                        })
-                                    })
-                                    .unwrap_or_default();
+                                let id = id as usize;
+                                if text_requested {
+                                    value = result_cell_text(&index, id, info.item.iSubItem);
+                                }
+                                if icon_requested && let Some(entry) = index.entries().get(id) {
+                                    info.item.iImage = ResultIcons::index(
+                                        index.name(id),
+                                        entry.attributes & 0x10 != 0,
+                                    );
+                                }
+                            }
+                            if text_requested {
+                                let value = value.unwrap_or_default();
                                 let encoded = wide(&value);
                                 let n = encoded
                                     .len()
@@ -3201,7 +3649,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                                     hwnd,
                                     row,
                                     info.item.iSubItem,
-                                    supplied && !value.is_empty() && n > 0,
+                                    n > 0,
                                 );
                                 std::ptr::copy_nonoverlapping(
                                     encoded.as_ptr(),
@@ -3240,19 +3688,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 0
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                SetTextColor(w as HDC, INK);
-                SetBkColor(w as HDC, PAPER);
-                app.brush as isize
+                let dc = w as HDC;
+                if app.high_contrast {
+                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                    SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+                    return GetSysColorBrush(COLOR_WINDOW) as isize;
+                }
+                let background = match GetDlgCtrlID(l as HWND) as u16 {
+                    RESULTS_LABEL => main_style::WHITE,
+                    OPEN | FOLDER | COPY | EXIT | STATUS | KEYBOARD_HINT => main_style::BOTTOM,
+                    _ => main_style::TOP,
+                };
+                SetTextColor(dc, main_style::TEXT);
+                SetBkColor(dc, background);
+                main_style::brush(dc, background) as isize
             }
             WM_CTLCOLOREDIT => {
-                SetTextColor(w as HDC, INK);
-                SetBkColor(w as HDC, WHITE);
+                let dc = w as HDC;
+                if app.high_contrast {
+                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                    SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+                    return GetSysColorBrush(COLOR_WINDOW) as isize;
+                }
+                SetTextColor(dc, main_style::TEXT);
+                SetBkColor(dc, main_style::WHITE);
                 app.edit_brush as isize
             }
             WM_ERASEBKGND => {
-                let mut rect: RECT = zeroed();
-                GetClientRect(hwnd, &mut rect);
-                FillRect(w as HDC, &rect, app.brush);
+                app.paint_main_background(w as HDC);
                 1
             }
             WM_CLOSE => {
@@ -3393,6 +3856,21 @@ unsafe fn clipboard(hwnd: HWND, value: &str) -> Result<()> {
         Ok(())
     }
 }
+pub(crate) fn result_cell_text(index: &Index, id: usize, column: i32) -> Option<String> {
+    let entry = index.entries().get(id)?;
+    if entry.attributes & 0x80000000 != 0 {
+        return None;
+    }
+    Some(match column {
+        0 => index.name(id).to_owned(),
+        1 => index.parent_path(id).to_owned(),
+        2 if entry.attributes & 0x10 != 0 => "目录".into(),
+        2 => format_size(entry.size),
+        3 => format_utc(entry.modified),
+        _ => return None,
+    })
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")

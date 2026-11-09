@@ -1,0 +1,131 @@
+//! Visual treatment of the native main-window controls.
+
+use std::mem::size_of;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::{
+    Foundation::{COLORREF, HWND, RECT},
+    Graphics::{Dwm::*, Gdi::*},
+    UI::{Controls::*, WindowsAndMessaging::*},
+};
+
+const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
+    red as u32 | (green as u32) << 8 | (blue as u32) << 16
+}
+
+pub(crate) const TOP: COLORREF = rgb(242, 246, 252);
+pub(crate) const BOTTOM: COLORREF = rgb(235, 242, 250);
+pub(crate) const TEXT: COLORREF = rgb(24, 39, 60);
+pub(crate) const WHITE: COLORREF = rgb(255, 255, 255);
+pub(crate) const LINE: COLORREF = rgb(203, 216, 232);
+pub(crate) const BLUE: COLORREF = rgb(23, 91, 191);
+
+pub(crate) fn high_contrast() -> bool {
+    let mut settings = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            settings.cbSize,
+            (&mut settings as *mut HIGHCONTRASTW).cast(),
+            0,
+        ) != 0
+            && settings.dwFlags.contains(HCF_HIGHCONTRASTON)
+    }
+}
+
+pub(crate) fn caption(hwnd: HWND, high_contrast: bool) {
+    let (background, foreground) = if high_contrast {
+        (u32::MAX, u32::MAX)
+    } else {
+        (BOTTOM, TEXT)
+    };
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, background),
+        (DWMWA_TEXT_COLOR, foreground),
+    ] {
+        unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&color as *const u32).cast(), 4) };
+    }
+}
+
+pub(crate) fn brush(dc: HDC, color: COLORREF) -> HBRUSH {
+    unsafe {
+        SetDCBrushColor(dc, color);
+        GetStockObject(DC_BRUSH)
+    }
+}
+
+pub(crate) fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+    unsafe { FillRect(dc, &rect, brush(dc, color)) };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Button {
+    Primary,
+    Outline,
+    Secondary,
+    Link,
+}
+
+pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: u32) {
+    use Button::*;
+
+    let dc = draw.hdc;
+    let rect = draw.rc;
+    let active = draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
+    let pressed = draw.uItemState & CDIS_SELECTED != 0;
+    let (background, border, foreground) = match style {
+        Primary if pressed => (rgb(13, 66, 154), BLUE, WHITE),
+        Primary if active => (rgb(21, 80, 174), BLUE, WHITE),
+        Primary => (BLUE, BLUE, WHITE),
+        Outline if active => (rgb(220, 233, 250), BLUE, BLUE),
+        Outline => (rgb(247, 250, 255), BLUE, BLUE),
+        Secondary if active => (rgb(222, 233, 247), rgb(154, 177, 208), TEXT),
+        Secondary => (rgb(247, 250, 255), LINE, TEXT),
+        Link if active => (rgb(222, 233, 247), rgb(222, 233, 247), BLUE),
+        Link => (TOP, TOP, BLUE),
+    };
+
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        let radius = (7 * dpi / 96).max(1) as i32;
+        SelectObject(dc, brush(dc, background));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, border);
+        RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        );
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, foreground);
+        let mut label = [0u16; 48];
+        let len = GetWindowTextW(draw.hdr.hwndFrom, label.as_mut_ptr(), label.len() as i32);
+        let mut text_rect = rect;
+        DrawTextW(
+            dc,
+            label.as_mut_ptr(),
+            len,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if draw.uItemState & CDIS_FOCUS != 0 {
+            let mut focus = rect;
+            let inset = (3 * dpi / 96).max(2) as i32;
+            InflateRect(&mut focus, -inset, -inset);
+            DrawFocusRect(dc, &focus);
+        }
+        RestoreDC(dc, saved);
+    }
+}

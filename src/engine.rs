@@ -18,6 +18,7 @@ const MAGIC: &[u8; 8] = b"WWSSIDX1";
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 const INCREMENTAL_LARGE_BYTES: usize = 16 * 1024 * 1024;
+const HIBERNATION_NAME_GROWTH_BYTES: usize = 4 * 1024 * 1024;
 
 // Only the opt-in presentation verifier enables this diagnostic. In ordinary
 // operation no timestamps, JSON values or path copies are created for it.
@@ -160,6 +161,24 @@ pub struct IndexDiagnostic {
     pub message: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChangeImpact {
+    /// Indexed rows changed only in these parent directories. Empty means no row changes.
+    Parents(Vec<u32>),
+    /// The batch may affect arbitrary results, for example after a root rescan.
+    Unknown,
+}
+
+impl ChangeImpact {
+    fn mark_parent(&mut self, parent: u32) {
+        if let Self::Parents(parents) = self
+            && parents.last() != Some(&parent)
+        {
+            parents.push(parent);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Index {
     pub(crate) entries: Vec<Entry>,
@@ -260,6 +279,9 @@ struct IncrementalState {
     delta_lookup: HashMap<(u32, u64), Vec<usize>>,
     original_names: HashMap<usize, (u32, u32)>,
     deleted_count: usize,
+    // Bytes in the name pool after its last exact interning pass. Appends are
+    // bounded across hibernations, so sparse changes need no full-table pass.
+    interned_name_bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -753,6 +775,10 @@ impl Index {
         &self.directories[self.entries[id].parent as usize]
     }
 
+    pub fn directory_path(&self, parent: u32) -> Option<&str> {
+        self.directories.get(parent as usize)
+    }
+
     pub fn full_path(&self, id: usize) -> PathBuf {
         Path::new(self.parent_path(id)).join(self.name(id))
     }
@@ -851,9 +877,12 @@ impl Index {
         Ok(())
     }
 
-    fn add_directory(&mut self, path: String) -> Result<u32> {
+    fn add_directory(&mut self, path: String, impact: &mut ChangeImpact) -> Result<u32> {
         if let Some(id) = self.directory_id(&path) {
             if &self.directories[id as usize] != path.as_str() {
+                // An existing directory ID now represents different text. The
+                // old path may have matched a query even if the new path does not.
+                *impact = ChangeImpact::Unknown;
                 let previous = self.directories[id as usize].to_owned();
                 self.directories.replace(id as usize, &path)?;
                 if let Some(lookup) = &self.incremental.directory_lookup {
@@ -934,7 +963,11 @@ impl Index {
             .count();
     }
 
-    fn parent_range(&self, parent: u32) -> std::ops::Range<usize> {
+    pub(crate) fn sorted_entry_count(&self) -> usize {
+        self.incremental.sorted_len
+    }
+
+    pub(crate) fn parent_range(&self, parent: u32) -> std::ops::Range<usize> {
         let entries = &self.entries[..self.incremental.sorted_len];
         entries.partition_point(|entry| entry.parent < parent)
             ..entries.partition_point(|entry| entry.parent <= parent)
@@ -988,26 +1021,39 @@ impl Index {
         }
     }
 
-    fn invalidate_subtree(&mut self, path: &str) {
+    fn invalidate_subtree(&mut self, path: &str, impact: &mut ChangeImpact) {
         let trace_started = refresh_trace_started();
         let deleted_before = self.incremental.deleted_count;
-        let key = path_key(path);
+        #[cfg(windows)]
+        let key: Vec<_> = ordinal_path_units(path).collect();
+        #[cfg(windows)]
+        let is_affected = |directory: &str| within_ordinal_path(directory, &key);
+        #[cfg(not(windows))]
+        let key = path.trim_end_matches(['/', '\\']);
+        #[cfg(not(windows))]
+        let is_affected = |directory: &str| within(directory.trim_end_matches(['/', '\\']), key);
         let affected: HashSet<u32> = self
             .directories
             .iter()
             .enumerate()
-            .filter_map(|(id, directory)| within(&path_key(directory), &key).then_some(id as u32))
+            .filter_map(|(id, directory)| is_affected(directory).then_some(id as u32))
             .collect();
         let directory_scan_ms =
             trace_started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
         for &parent in &affected {
+            let before = self.incremental.deleted_count;
             for id in self.parent_range(parent) {
                 self.invalidate_entry(id);
             }
+            if self.incremental.deleted_count != before {
+                impact.mark_parent(parent);
+            }
         }
         for id in self.incremental.sorted_len..self.entries.len() {
-            if affected.contains(&self.entries[id].parent) {
+            let entry = self.entries[id];
+            if entry.attributes & ATTR_DELETED == 0 && affected.contains(&entry.parent) {
                 self.invalidate_entry(id);
+                impact.mark_parent(entry.parent);
             }
         }
         refresh_trace(
@@ -1097,7 +1143,7 @@ impl Index {
     /// 目录变化只重扫该子树；不会因单个文件事件重建整个索引。
     pub fn refresh_paths(&mut self, paths: &[PathBuf], options: &ScanOptions) -> Result<()> {
         prepare_path_keys()?;
-        self.refresh_paths_inner(paths, options, true)
+        self.refresh_paths_inner(paths, options, true, &mut ChangeImpact::Unknown)
     }
 
     /// Typed kernel notifications. A known directory's ordinary metadata event
@@ -1107,6 +1153,33 @@ impl Index {
         &mut self,
         changes: &[crate::watch::Change],
         options: &ScanOptions,
+    ) -> Result<()> {
+        self.refresh_changes_inner(changes, options, &mut ChangeImpact::Unknown)
+    }
+
+    pub fn refresh_changes_with_impact(
+        &mut self,
+        changes: &[crate::watch::Change],
+        options: &ScanOptions,
+    ) -> Result<ChangeImpact> {
+        let errors_before = self.stats.errors;
+        let mut impact = ChangeImpact::Parents(Vec::new());
+        self.refresh_changes_inner(changes, options, &mut impact)?;
+        if self.stats.errors != errors_before {
+            return Ok(ChangeImpact::Unknown);
+        }
+        if let ChangeImpact::Parents(parents) = &mut impact {
+            parents.sort_unstable();
+            parents.dedup();
+        }
+        Ok(impact)
+    }
+
+    fn refresh_changes_inner(
+        &mut self,
+        changes: &[crate::watch::Change],
+        options: &ScanOptions,
+        impact: &mut ChangeImpact,
     ) -> Result<()> {
         use crate::watch::ChangeKind;
         let setup_started = refresh_trace_started();
@@ -1132,6 +1205,9 @@ impl Index {
         let mut conservative = Vec::new();
         for change in changes {
             if change.kind != ChangeKind::Modified {
+                if change.kind == ChangeKind::Rescan {
+                    *impact = ChangeImpact::Unknown;
+                }
                 conservative.push(change.path.clone());
                 continue;
             }
@@ -1180,6 +1256,11 @@ impl Index {
                     } else if actual_name != self.name(id) {
                         "actual_name_changed"
                     } else {
+                        if (previous.attributes, previous.size, previous.modified)
+                            != (*attributes, *size, *modified)
+                        {
+                            impact.mark_parent(previous.parent);
+                        }
                         self.entries[id].attributes = *attributes;
                         self.entries[id].size = *size;
                         self.entries[id].modified = *modified;
@@ -1225,7 +1306,7 @@ impl Index {
         if conservative.is_empty() {
             Ok(())
         } else {
-            self.refresh_paths(&conservative, options)
+            self.refresh_paths_inner(&conservative, options, true, impact)
         }
     }
 
@@ -1234,6 +1315,7 @@ impl Index {
         paths: &[PathBuf],
         options: &ScanOptions,
         expand_hard_links: bool,
+        impact: &mut ChangeImpact,
     ) -> Result<()> {
         let setup_started = refresh_trace_started();
         self.prepare_directory_lookup()?;
@@ -1298,7 +1380,8 @@ impl Index {
             // any indexing work, and errors still leave this call immediately.
             let refreshed = (|| -> Result<()> {
                 if is_root {
-                    self.invalidate_subtree(&display_path(&path)?);
+                    *impact = ChangeImpact::Unknown;
+                    self.invalidate_subtree(&display_path(&path)?, impact);
                     match metadata_fields(&path) {
                         Ok((attributes, _, _))
                             if attributes & ATTR_DIRECTORY != 0
@@ -1307,7 +1390,7 @@ impl Index {
                             subtree_scan_started = refresh_trace_started();
                             subtree_scan_before =
                                 trace_started.map(|_| (self.entries.len(), self.directories.len()));
-                            let mut stack = vec![self.add_directory(display_path(&path)?)?];
+                            let mut stack = vec![self.add_directory(display_path(&path)?, impact)?];
                             let no_cancel = AtomicBool::new(false);
                             while let Some(parent) = stack.pop() {
                                 self.scan_delta_directory(
@@ -1316,6 +1399,7 @@ impl Index {
                                     options.include_hidden,
                                     &no_cancel,
                                     &mut stack,
+                                    impact,
                                 )?;
                                 if trace_started.is_some() {
                                     scanned_directories += 1;
@@ -1355,7 +1439,9 @@ impl Index {
                         if expand_hard_links && attributes & ATTR_DIRECTORY == 0 && link_count > 1 {
                             match hard_link_paths(&path) {
                                 Ok(paths) => aliases.extend(paths),
-                                Err(error) if is_missing_file(&error) => {}
+                                Err(error) if is_missing_file(&error) => {
+                                    *impact = ChangeImpact::Unknown;
+                                }
                                 Err(error) => self.record_error(
                                     "incremental-hard-link-enumeration",
                                     &path,
@@ -1365,23 +1451,28 @@ impl Index {
                         }
                         if !options.include_hidden && attributes & ATTR_HIDDEN != 0 {
                             if let Some(id) = old {
-                                if self.entries[id].is_dir() {
-                                    self.invalidate_subtree(&display_path(&path)?);
-                                }
-                                self.invalidate_entry(id);
+                                self.remove_changed_entry(id, &path, impact)?;
                             }
                             return Ok(());
                         }
                         if let Some(id) = old {
-                            if self.entries[id].is_dir() {
-                                self.invalidate_subtree(&display_path(&path)?);
+                            let previous = self.entries[id];
+                            if previous.is_dir() {
+                                self.remove_changed_entry(id, &path, impact)?;
+                            } else {
+                                if (previous.attributes, previous.size, previous.modified)
+                                    != (attributes, size, modified)
+                                    || self.name(id) != name
+                                {
+                                    impact.mark_parent(previous.parent);
+                                }
+                                self.invalidate_entry(id);
                             }
-                            self.invalidate_entry(id);
                         }
                         let parent = if let Some(parent) = parent {
                             parent
                         } else {
-                            self.add_directory(parent_display)?
+                            self.add_directory(parent_display, impact)?
                         };
                         if let Some(id) = old {
                             self.update_entry_name(id, name)?;
@@ -1396,13 +1487,14 @@ impl Index {
                             }
                         } else {
                             self.append_delta(name, parent, attributes, size, modified)?;
+                            impact.mark_parent(parent);
                         }
                         if attributes & ATTR_DIRECTORY != 0 && attributes & ATTR_REPARSE_POINT == 0
                         {
                             subtree_scan_started = refresh_trace_started();
                             subtree_scan_before =
                                 trace_started.map(|_| (self.entries.len(), self.directories.len()));
-                            let mut stack = vec![self.add_directory(display_path(&path)?)?];
+                            let mut stack = vec![self.add_directory(display_path(&path)?, impact)?];
                             let no_cancel = AtomicBool::new(false);
                             while let Some(parent) = stack.pop() {
                                 self.scan_delta_directory(
@@ -1411,6 +1503,7 @@ impl Index {
                                     options.include_hidden,
                                     &no_cancel,
                                     &mut stack,
+                                    impact,
                                 )?;
                                 if trace_started.is_some() {
                                     scanned_directories += 1;
@@ -1418,22 +1511,14 @@ impl Index {
                             }
                         }
                     }
-                    Err(error) if crate::metadata_broker::is_reserved_namespace(&error) => {
+                    Err(error)
+                        if is_missing_file(&error)
+                            || crate::metadata_broker::is_reserved_namespace(&error) =>
+                    {
                         // Only an authenticated helper's real reserved-ancestor FRN
                         // proof excludes this namespace; Access5 alone never does.
                         if let Some(id) = old {
-                            if self.entries[id].is_dir() {
-                                self.invalidate_subtree(&display_path(&path)?);
-                            }
-                            self.invalidate_entry(id);
-                        }
-                    }
-                    Err(error) if is_missing_file(&error) => {
-                        if let Some(id) = old {
-                            if self.entries[id].is_dir() {
-                                self.invalidate_subtree(&display_path(&path)?);
-                            }
-                            self.invalidate_entry(id);
+                            self.remove_changed_entry(id, &path, impact)?;
                         }
                     }
                     Err(error) => self.record_error("incremental-file-metadata", &path, &error),
@@ -1478,9 +1563,24 @@ impl Index {
                 })
             });
             if !aliases.is_empty() {
-                self.refresh_paths_inner(&aliases, options, false)?;
+                self.refresh_paths_inner(&aliases, options, false, impact)?;
             }
         }
+        Ok(())
+    }
+
+    fn remove_changed_entry(
+        &mut self,
+        id: usize,
+        path: &Path,
+        impact: &mut ChangeImpact,
+    ) -> Result<()> {
+        let previous = self.entries[id];
+        if previous.is_dir() {
+            self.invalidate_subtree(&display_path(path)?, impact);
+        }
+        self.invalidate_entry(id);
+        impact.mark_parent(previous.parent);
         Ok(())
     }
 
@@ -1491,9 +1591,21 @@ impl Index {
         include_hidden: bool,
         cancel: &AtomicBool,
         stack: &mut Vec<u32>,
+        impact: &mut ChangeImpact,
     ) -> Result<()> {
         let first_new = self.entries.len();
-        scan_directory(self, parent, excluded, include_hidden, cancel, stack)?;
+        scan_directory(
+            self,
+            parent,
+            excluded,
+            include_hidden,
+            cancel,
+            stack,
+            impact,
+        )?;
+        if self.entries.len() != first_new {
+            impact.mark_parent(parent);
+        }
         for id in first_new..self.entries.len() {
             self.incremental
                 .delta_lookup
@@ -1527,7 +1639,50 @@ impl Index {
         }
         self.entries = entries;
         self.names = names;
+        self.incremental.interned_name_bytes = None;
         self.sort_for_incremental();
+    }
+
+    /// Call after readers and writers have stopped for hibernation. A prepared
+    /// snapshot can restore the same wire data without repeating canonicalization.
+    pub fn prepare_hibernation(&mut self) -> Result<u64> {
+        let started = refresh_trace_started();
+        let sorted = self.incremental.sorted_len != self.entries.len()
+            || !self.incremental.original_names.is_empty();
+        if sorted {
+            self.sort_for_incremental();
+        }
+        let interned = self.incremental.interned_name_bytes.is_none_or(|base| {
+            self.names.len().saturating_sub(base) > HIBERNATION_NAME_GROWTH_BYTES
+        });
+        if interned {
+            let spare = if self.names.len() >= INCREMENTAL_LARGE_BYTES {
+                128 * 1024
+            } else {
+                0
+            };
+            self.intern_names(spare)?;
+        }
+        refresh_trace(
+            "snapshot_prepare_hibernation",
+            None,
+            started,
+            || serde_json::json!({"sorted":sorted,"interned":interned,"names_bytes":self.names.len()}),
+        );
+        Ok(self
+            .incremental
+            .interned_name_bytes
+            .context("休眠名称池未完成准备")? as u64)
+    }
+
+    fn intern_names(&mut self, spare: usize) -> Result<()> {
+        if let Some(names) =
+            crate::name_pool::deduplicate_names_with_spare(&mut self.entries, &self.names, spare)?
+        {
+            self.names = names;
+        }
+        self.incremental.interned_name_bytes = Some(self.names.len());
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1600,13 +1755,44 @@ impl Index {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("无法打开索引：{}", path.display()))?;
+        let mut file =
+            File::open(path).with_context(|| format!("无法打开索引：{}", path.display()))?;
+        Self::load_file(&mut file, None, None)
+    }
+
+    /// The optional verifier must be an independent read-only handle to the
+    /// same pinned file, validated against the handoff fingerprint by resume.
+    pub(crate) fn load_hibernation(
+        file: &mut File,
+        interned_name_bytes: Option<u64>,
+        verifier: Option<File>,
+    ) -> Result<Self> {
+        let Some(verifier) = verifier else {
+            return Self::load_file(file, interned_name_bytes, None);
+        };
+        std::thread::scope(|scope| {
+            let checksum = std::thread::Builder::new()
+                .name("校验休眠快照".into())
+                .spawn_scoped(scope, || read_wire_checksum(verifier))
+                .ok();
+            Self::load_file(file, interned_name_bytes, checksum)
+        })
+    }
+
+    fn load_file(
+        file: &mut File,
+        interned_name_bytes: Option<u64>,
+        checksum_worker: Option<std::thread::ScopedJoinHandle<'_, Result<u64>>>,
+    ) -> Result<Self> {
+        let read_started = refresh_trace_started();
         let length = file.metadata()?.len();
         ensure!(
             (72..=MAX_DATABASE_BYTES).contains(&length),
             "索引文件长度无效"
         );
         let mut input = HashedReader::new(BufReader::with_capacity(1024 * 1024, file));
+        let parallel_checksum = checksum_worker.is_some();
+        input.hash_inline = !parallel_checksum;
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
         ensure!(&magic == MAGIC, "索引格式或版本不受支持");
@@ -1641,6 +1827,13 @@ impl Index {
                 && elapsed_ms >= 0.0,
             "索引统计字段无效"
         );
+        let prepared_names = interned_name_bytes
+            .filter(|&base| {
+                base <= names_len && names_len - base <= HIBERNATION_NAME_GROWTH_BYTES as u64
+            })
+            .map(|base| base as usize);
+        let mut prepared_order = prepared_names.is_some();
+        let names_dirs_started = refresh_trace_started();
         let mut names = Vec::new();
         let name_slack = if names_len >= INCREMENTAL_LARGE_BYTES as u64 {
             128 * 1024
@@ -1654,6 +1847,10 @@ impl Index {
         input.read_exact(&mut names)?;
         let names = String::from_utf8(names).context("索引文件名编码损坏")?;
         let arena = names.as_str();
+        // If the entire arena lacks these ASCII bytes, every referenced name
+        // slice does too. Legacy snapshots can have arbitrary unreferenced
+        // bytes, so a hit here still uses the original per-entry validation.
+        let clean_name_arena = memchr::memchr3(0, b'/', b'\\', arena.as_bytes()).is_none();
         let directories = DirectoryPool::read_from(
             &mut input,
             directory_count as usize,
@@ -1667,10 +1864,16 @@ impl Index {
                 directories: if directory_count >= 65_536 { 4096 } else { 0 },
             },
         )?;
+        refresh_trace(
+            "snapshot_name_directory_decode",
+            None,
+            names_dirs_started,
+            || serde_json::json!({"names_bytes":names_len,"directories":directory_count,"clean_name_arena":clean_name_arena}),
+        );
         // Reserve normal incremental slack on the very first allocation,
         // avoiding an old+new 105 MiB copy for the first appended live file.
         // This finite slack is not a lifetime bound on future growth.
-        let mut entries = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
         entries
             .try_reserve_exact(
                 count as usize
@@ -1683,7 +1886,7 @@ impl Index {
             .context("内存不足，无法加载文件索引")?;
         let mut actual_files = 0;
         let mut actual_folders = 0;
-        read_wire_entries(&mut input, count as usize, |item| {
+        let accept_entry = |item: Entry| {
             let start = item.name_start as usize;
             let end = start
                 .checked_add(item.name_len as usize)
@@ -1700,9 +1903,17 @@ impl Index {
             ensure!(
                 name != "."
                     && name != ".."
-                    && memchr::memchr3(0, b'/', b'\\', name.as_bytes()).is_none(),
+                    && (clean_name_arena
+                        || memchr::memchr3(0, b'/', b'\\', name.as_bytes()).is_none()),
                 "索引名称无效"
             );
+            if prepared_order && let Some(previous) = entries.last() {
+                let previous_start = previous.name_start as usize;
+                prepared_order = previous.parent < item.parent
+                    || (previous.parent == item.parent
+                        && &arena[previous_start..previous_start + previous.name_len as usize]
+                            <= name);
+            }
             if item.attributes & ATTR_DELETED == 0 {
                 if item.is_dir() {
                     actual_folders += 1;
@@ -1712,8 +1923,50 @@ impl Index {
             }
             entries.push(item);
             Ok(())
+        };
+        // Replay usually needs this table immediately. Directory paths have
+        // already been checked and are independent of the remaining wire data.
+        let directory_lookup = std::thread::scope(|scope| {
+            let worker = (prepared_names.is_some() && directories.len() >= 65_536)
+                .then(|| {
+                    std::thread::Builder::new()
+                        .name("恢复目录查找表".into())
+                        .spawn_scoped(scope, || {
+                            let started = refresh_trace_started();
+                            let result = prepare_path_keys().and_then(|()| {
+                                crate::directory_lookup::DirectoryLookup::from_directories(
+                                    &directories,
+                                    key_hash,
+                                    path_equal,
+                                )
+                            });
+                            refresh_trace("snapshot_directory_lookup", None, started, || {
+                                serde_json::json!({"directories":directories.len(),"succeeded":result.is_ok()})
+                            });
+                            result
+                        })
+                        .ok()
+                })
+                .flatten();
+            let entries_started = refresh_trace_started();
+            let checked = read_wire_entries(&mut input, count as usize, accept_entry);
+            refresh_trace(
+                "snapshot_entry_decode",
+                None,
+                entries_started,
+                || serde_json::json!({"entries":count,"succeeded":checked.is_ok()}),
+            );
+            let lookup = worker
+                .and_then(|thread| thread.join().ok())
+                .and_then(Result::ok);
+            checked.map(|()| lookup)
         })?;
-        let checksum = input.checksum;
+        let checksum = match checksum_worker {
+            Some(worker) => worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("休眠快照校验线程异常退出"))??,
+            None => input.checksum,
+        };
         let mut expected = [0; 8];
         input.inner.read_exact(&mut expected)?;
         ensure!(
@@ -1729,6 +1982,12 @@ impl Index {
             actual_files == files && actual_folders == folders,
             "索引文件类型统计不符"
         );
+        refresh_trace(
+            "snapshot_read_validate",
+            None,
+            read_started,
+            || serde_json::json!({"wire_bytes":length,"entries":count,"prepared_order":prepared_order,"parallel_checksum":parallel_checksum}),
+        );
         let mut index = Self {
             entries,
             names,
@@ -1739,22 +1998,38 @@ impl Index {
                 errors,
                 elapsed_ms,
             },
-            incremental: IncrementalState::default(),
+            incremental: IncrementalState {
+                directory_lookup,
+                ..Default::default()
+            },
             diagnostics: Vec::new(),
             name_order: Mutex::new(NameOrderCache::default()),
             name_prefixes: OnceLock::new(),
             name_grams: OnceLock::new(),
         };
-        index.sort_for_incremental();
-        // NTFS journal reconstruction has finished before this load boundary.
-        // Preserve every ID (including tombstones), changing offsets only.
-        // Allocation failure leaves both entries and the old arena intact.
-        if let Ok(Some(names)) = crate::name_pool::deduplicate_names_with_spare(
-            &mut index.entries,
-            &index.names,
-            name_slack,
-        ) {
-            index.names = names;
+        if let Some(prepared_names) = prepared_names.filter(|_| prepared_order) {
+            index.incremental.sorted_len = index.entries.len();
+            index.incremental.deleted_count = (count - files - folders) as usize;
+            index.incremental.interned_name_bytes = Some(prepared_names);
+        } else {
+            let sort_started = refresh_trace_started();
+            index.sort_for_incremental();
+            refresh_trace(
+                "snapshot_parent_sort",
+                None,
+                sort_started,
+                || serde_json::json!({"entries":count}),
+            );
+            // NTFS reconstruction has finished. Allocation failure keeps every
+            // entry and name offset intact and leaves the snapshot usable.
+            let intern_started = refresh_trace_started();
+            let interned = index.intern_names(name_slack).is_ok();
+            refresh_trace(
+                "snapshot_name_intern",
+                None,
+                intern_started,
+                || serde_json::json!({"succeeded":interned,"names_bytes":index.names.len()}),
+            );
         }
         Ok(index)
     }
@@ -1804,7 +2079,7 @@ pub fn build(
             continue;
         }
         accepted.push(key);
-        stack.push(index.add_directory(root)?);
+        stack.push(index.add_directory(root, &mut ChangeImpact::Unknown)?);
     }
     let mut last_progress = Instant::now() - Duration::from_secs(1);
     while let Some(parent) = stack.pop() {
@@ -1820,6 +2095,7 @@ pub fn build(
             options.include_hidden,
             cancel,
             &mut stack,
+            &mut ChangeImpact::Unknown,
         )?;
     }
     index.stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1958,6 +2234,15 @@ fn within(candidate: &str, parent: &str) -> bool {
         || candidate
             .strip_prefix(parent)
             .is_some_and(|tail| tail.starts_with(['/', '\\']))
+}
+
+#[cfg(windows)]
+fn within_ordinal_path(candidate: &str, parent_key: &[u16]) -> bool {
+    // The same normalized UTF-16 units used by path_key, read only to the
+    // first mismatch or the next separator. No full path allocation is needed.
+    let mut units = ordinal_path_units(candidate);
+    parent_key.iter().all(|&unit| units.next() == Some(unit))
+        && units.next().is_none_or(|unit| unit == u16::from(b'\\'))
 }
 
 fn should_skip(path: &Path, excluded: &[String]) -> bool {
@@ -2325,6 +2610,7 @@ fn accept_directory_entry(
     size: u64,
     modified: u64,
     stack: &mut Vec<u32>,
+    impact: &mut ChangeImpact,
 ) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -2340,7 +2626,7 @@ fn accept_directory_entry(
     if !should_skip(&path, excluded) {
         index.push(name, parent, attributes, size, modified)?;
         if attributes & ATTR_DIRECTORY != 0 && attributes & ATTR_REPARSE_POINT == 0 {
-            stack.push(index.add_directory(display_path(&path)?)?);
+            stack.push(index.add_directory(display_path(&path)?, impact)?);
         }
     }
     Ok(())
@@ -2354,6 +2640,7 @@ fn scan_directory(
     include_hidden: bool,
     cancel: &AtomicBool,
     stack: &mut Vec<u32>,
+    impact: &mut ChangeImpact,
 ) -> Result<()> {
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
@@ -2412,6 +2699,7 @@ fn scan_directory(
                     entry.size,
                     entry.modified,
                     stack,
+                    impact,
                 )
             };
             if let Some(remote) = crate::metadata_broker::enumerate(&directory, &mut visitor) {
@@ -2473,6 +2761,7 @@ fn scan_directory(
                     size,
                     modified,
                     stack,
+                    impact,
                 )?;
             }
             Err(error) => index.record_error(
@@ -2502,6 +2791,7 @@ fn scan_directory(
     include_hidden: bool,
     cancel: &AtomicBool,
     stack: &mut Vec<u32>,
+    impact: &mut ChangeImpact,
 ) -> Result<()> {
     let directory = PathBuf::from(&index.directories[parent as usize]);
     let entries = match fs::read_dir(&directory) {
@@ -2558,7 +2848,7 @@ fn scan_directory(
             modified,
         )?;
         if is_dir {
-            stack.push(index.add_directory(display_path(&path)?)?);
+            stack.push(index.add_directory(display_path(&path)?, impact)?);
         }
     }
     Ok(())
@@ -2598,6 +2888,36 @@ fn hash_bytes(checksum: &mut u64, bytes: &[u8]) {
         *checksum = (*checksum ^ byte as u64).wrapping_mul(FNV_PRIME);
     }
 }
+
+fn read_wire_checksum(mut file: File) -> Result<u64> {
+    const BUFFER_BYTES: usize = 1024 * 1024;
+    let started = refresh_trace_started();
+    let length = file.metadata()?.len();
+    ensure!(
+        (72..=MAX_DATABASE_BYTES).contains(&length),
+        "索引文件长度无效"
+    );
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(BUFFER_BYTES)
+        .context("无法准备休眠快照校验缓冲")?;
+    bytes.resize(BUFFER_BYTES, 0);
+    let mut remaining = length - 8;
+    let mut checksum = FNV_OFFSET;
+    while remaining != 0 {
+        let count = remaining.min(BUFFER_BYTES as u64) as usize;
+        file.read_exact(&mut bytes[..count])?;
+        hash_bytes(&mut checksum, &bytes[..count]);
+        remaining -= count as u64;
+    }
+    refresh_trace(
+        "snapshot_checksum_worker",
+        None,
+        started,
+        || serde_json::json!({"wire_bytes":length}),
+    );
+    Ok(checksum)
+}
 struct HashedWriter<W> {
     inner: W,
     checksum: u64,
@@ -2623,12 +2943,14 @@ impl<W: Write> Write for HashedWriter<W> {
 struct HashedReader<R> {
     inner: R,
     checksum: u64,
+    hash_inline: bool,
 }
 impl<R: Read> HashedReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
             checksum: FNV_OFFSET,
+            hash_inline: true,
         }
     }
     #[cfg(test)]
@@ -2646,13 +2968,15 @@ impl<R: Read> HashedReader<R> {
 impl<R: Read> Read for HashedReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         let count = self.inner.read(bytes)?;
-        hash_bytes(&mut self.checksum, &bytes[..count]);
+        if self.hash_inline {
+            hash_bytes(&mut self.checksum, &bytes[..count]);
+        }
         Ok(count)
     }
 }
 
 // Bounded wire buffering only: no alignment/native-layout assumption and no
-// N-record copy. Hash through HashedReader before decoding, never through inner.
+// N-record copy. The caller validates the whole stream via inline or concurrent FNV.
 fn read_wire_entries<R: Read>(
     input: &mut HashedReader<R>,
     count: usize,
@@ -3070,6 +3394,107 @@ mod tests {
     }
 
     #[test]
+    fn prepared_hibernation_reuses_bounded_growth_and_validates_order_and_checksum() {
+        let fixture = Fixture::new();
+        for folder in ["left", "right"] {
+            fs::create_dir(fixture.0.join(folder)).unwrap();
+            fs::write(fixture.0.join(folder).join("shared.txt"), b"x").unwrap();
+        }
+        let options = fixture.options();
+        let mut index = scan(&options);
+        let old_len = index.names.len();
+        let prepared = index.prepare_hibernation().unwrap();
+        assert!(prepared < old_len as u64);
+        let database = fixture.0.join("hibernation.db");
+        let load =
+            || Index::load_hibernation(&mut File::open(&database).unwrap(), Some(prepared), None);
+        index.save(&database).unwrap();
+        let mut loaded = load().unwrap();
+        assert_eq!(
+            loaded.incremental.interned_name_bytes,
+            Some(prepared as usize)
+        );
+
+        let new_file = fixture.0.join("left/new.txt");
+        fs::write(&new_file, b"y").unwrap();
+        loaded.refresh_paths(&[new_file], &options).unwrap();
+        assert_eq!(loaded.prepare_hibernation().unwrap(), prepared);
+        assert!(loaded.names.len() > prepared as usize);
+        loaded.save(&database).unwrap();
+        let mut restored = load().unwrap();
+        assert_eq!(
+            restored.incremental.interned_name_bytes,
+            Some(prepared as usize)
+        );
+        assert_eq!(restored.incremental.sorted_len, restored.entries.len());
+        assert_eq!(restored.stats.files, 3);
+        let ordered = (0..restored.entries.len())
+            .map(|id| restored.full_path(id))
+            .collect::<Vec<_>>();
+
+        // Even a valid checksum and claimed preparation do not let an
+        // unsorted legacy file publish the wrong parent ranges.
+        let last = restored.entries.len() - 1;
+        restored.entries.swap(0, last);
+        restored.save(&database).unwrap();
+        let sorted = load().unwrap();
+        assert_eq!(
+            (0..sorted.entries.len())
+                .map(|id| sorted.full_path(id))
+                .collect::<Vec<_>>(),
+            ordered
+        );
+        let mut bad = fs::read(&database).unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&database, bad).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
+    fn parallel_snapshot_checksum_rejects_valid_structure_with_corrupted_body() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("name.txt"), b"x").unwrap();
+        let mut index = scan(&fixture.options());
+        let prepared = index.prepare_hibernation().unwrap();
+        let path = fixture.0.join("parallel.db");
+        index.save(&path).unwrap();
+        let load = || {
+            Index::load_hibernation(
+                &mut File::open(&path).unwrap(),
+                Some(prepared),
+                Some(File::open(&path).unwrap()),
+            )
+        };
+        assert_eq!(load().unwrap().stats.files, 1);
+        let mut invalid = fs::read(&path).unwrap();
+        let modified_time = invalid.len() - 16;
+        invalid[modified_time] ^= 1;
+        fs::write(&path, invalid).unwrap();
+        assert!(load().unwrap_err().to_string().contains("索引校验失败"));
+    }
+
+    #[test]
+    fn loaded_name_arena_checks_referenced_spans_when_unreferenced_bytes_are_forbidden() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("name.txt"), b"x").unwrap();
+        let mut index = scan(&fixture.options());
+        let prepared = index.prepare_hibernation().unwrap();
+        let path = fixture.0.join("unreferenced.db");
+        let load =
+            || Index::load_hibernation(&mut File::open(&path).unwrap(), Some(prepared), None);
+        index.names.push_str("/\\\0");
+        index.save(&path).unwrap();
+        assert_eq!(load().unwrap().name(0), "name.txt");
+        assert_eq!(Index::load(&path).unwrap().name(0), "name.txt");
+
+        let start = index.entries[0].name_start as usize;
+        index.names.replace_range(start..start + 1, "/");
+        index.save(&path).unwrap();
+        assert!(load().unwrap_err().to_string().contains("索引名称无效"));
+        assert!(Index::load(&path).is_err());
+    }
+
+    #[test]
     fn corrupt_and_oversized_database_is_rejected() {
         let fixture = Fixture::new();
         fs::write(fixture.0.join("x.txt"), b"x").unwrap();
@@ -3161,6 +3586,48 @@ mod tests {
         }
         assert!(path_equal("C:/测试/μ/", "c:\\测试\\Μ"));
         assert_eq!(key_hash("C:/测试/μ/"), key_hash("c:\\测试\\Μ"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinal_subtree_prefix_matches_materialized_path_keys() {
+        prepare_path_keys().unwrap();
+        let paths = [
+            "",
+            "/",
+            "\\",
+            "C:",
+            "C:\\",
+            "c:/",
+            "C:\\Parent",
+            "c:/parent//",
+            "C:\\PARENT\\child",
+            "C:\\Parentish",
+            "D:\\Parent",
+            "C:\\测试\\μ",
+            "c:/测试/Μ/文档",
+            "C:\\K",
+            "C:\\K\\suffix",
+            "C:\\ß",
+            "C:\\ẞ\\suffix",
+            "C:\\𐐨",
+            "C:\\𐐀\\suffix",
+            "C:\\�\\suffix",
+            "\\\\server\\share",
+            "//SERVER/share/folder/",
+            "\\\\?\\C:\\Parent\\child",
+        ];
+        for parent in paths {
+            let key: Vec<_> = ordinal_path_units(parent).collect();
+            let legacy_parent = path_key(parent);
+            for candidate in paths {
+                assert_eq!(
+                    within_ordinal_path(candidate, &key),
+                    within(&path_key(candidate), &legacy_parent),
+                    "{candidate:?} below {parent:?}"
+                );
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -3736,6 +4203,83 @@ mod tests {
     }
 
     #[test]
+    fn typed_file_impact_tracks_changes_and_ignores_unchanged_rows() {
+        use crate::watch::{Change, ChangeKind};
+        let fixture = Fixture::new();
+        let left = fixture.0.join("left");
+        let right = fixture.0.join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let source = left.join("file.txt");
+        let target = right.join("renamed.txt");
+        let excluded = fixture.0.join("excluded.txt");
+        fs::write(&source, b"old").unwrap();
+        let mut options = fixture.options();
+        options.excluded.push(excluded.clone());
+        let mut index = scan(&options);
+        index.prepare_directory_lookup().unwrap();
+        let left_id = index.directory_id(&display_path(&left).unwrap()).unwrap();
+        let right_id = index.directory_id(&display_path(&right).unwrap()).unwrap();
+        let mut both_parents = vec![left_id, right_id];
+        both_parents.sort_unstable();
+        let modified = |path: &Path| Change {
+            path: path.to_owned(),
+            kind: ChangeKind::Modified,
+        };
+        let namespace = |path: &Path| Change {
+            path: path.to_owned(),
+            kind: ChangeKind::Namespace,
+        };
+        fs::write(&excluded, b"ignored").unwrap();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(&[modified(&source), namespace(&excluded)], &options)
+                .unwrap(),
+            ChangeImpact::Parents(vec![])
+        );
+        fs::write(&source, b"size changed").unwrap();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(&[modified(&source)], &options)
+                .unwrap(),
+            ChangeImpact::Parents(vec![left_id])
+        );
+        fs::rename(&source, &target).unwrap();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(&[namespace(&source), namespace(&target)], &options)
+                .unwrap(),
+            ChangeImpact::Parents(both_parents)
+        );
+        assert!(index.find_entry(left_id, "file.txt").is_none());
+        assert!(index.find_entry(right_id, "renamed.txt").is_some());
+        assert_eq!(index.stats.files, 1);
+        let root_id = index
+            .directory_id(&display_path(&fixture.0).unwrap())
+            .unwrap();
+        let mut subtree_parents = vec![root_id, right_id];
+        subtree_parents.sort_unstable();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(&[namespace(&right)], &options)
+                .unwrap(),
+            ChangeImpact::Parents(subtree_parents)
+        );
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(
+                    &[Change {
+                        path: fixture.0.clone(),
+                        kind: ChangeKind::Rescan,
+                    }],
+                    &options,
+                )
+                .unwrap(),
+            ChangeImpact::Unknown
+        );
+    }
+
+    #[test]
     fn typed_directory_reparse_semantics_change_keeps_conservative_rescan() {
         use crate::watch::{Change, ChangeKind};
         let fixture = Fixture::new();
@@ -3789,7 +4333,9 @@ mod tests {
             (Vec::new(), String::new(), Vec::new());
         for number in 0..80 {
             let directory = format!("directory-{number}");
-            let parent = initial.add_directory(directory.clone()).unwrap();
+            let parent = initial
+                .add_directory(directory.clone(), &mut ChangeImpact::Unknown)
+                .unwrap();
             standard_directories.push(directory);
             let name = format!("name-{number}.txt");
             initial.push(&name, parent, 0, 0, 0).unwrap();
@@ -4007,6 +4553,32 @@ mod tests {
     }
 
     #[test]
+    fn deleted_subtree_does_not_invalidate_a_prefix_sibling() {
+        let fixture = Fixture::new();
+        let removed = fixture.0.join("前缀");
+        let retained = fixture.0.join("前缀保留");
+        for path in [&removed, &retained] {
+            fs::create_dir_all(path.join("nested")).unwrap();
+            fs::write(path.join("nested/data.txt"), b"x").unwrap();
+        }
+        let options = fixture.options();
+        let mut index = scan(&options);
+        fs::remove_dir_all(&removed).unwrap();
+        index.refresh_paths(&[removed], &options).unwrap();
+        assert_eq!((index.stats.files, index.stats.folders), (1, 2));
+        let live_file = index
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.attributes & ATTR_DELETED == 0 && !entry.is_dir())
+            .unwrap();
+        assert_eq!(
+            index.full_path(live_file.0),
+            retained.join("nested/data.txt")
+        );
+    }
+
+    #[test]
     fn incremental_directory_tree_and_overflow_root_rescan() {
         let fixture = Fixture::new();
         let options = fixture.options();
@@ -4123,6 +4695,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn directory_case_only_rename_updates_shared_descendant_paths() {
+        use crate::watch::{Change, ChangeKind};
         let fixture = Fixture::new();
         let old = fixture.0.join("case-folder");
         let new = fixture.0.join("CASE-FOLDER");
@@ -4134,7 +4707,18 @@ mod tests {
             .find(|&id| index.name(id) == "case-folder")
             .unwrap();
         fs::rename(&old, &new).unwrap();
-        index.refresh_paths(&[old, new.clone()], &options).unwrap();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(
+                    &[old, new.clone()].map(|path| Change {
+                        path,
+                        kind: ChangeKind::Namespace,
+                    }),
+                    &options,
+                )
+                .unwrap(),
+            ChangeImpact::Unknown
+        );
         assert_eq!(index.name(old_id), "CASE-FOLDER");
         let child = (0..index.entries.len())
             .find(|&id| {
@@ -4148,6 +4732,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn notified_hard_link_refreshes_all_included_aliases_without_full_scan() {
+        use crate::watch::{Change, ChangeKind};
         let fixture = Fixture::new();
         let outside = Fixture::new();
         let first = fixture.0.join("first.txt");
@@ -4174,7 +4759,23 @@ mod tests {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_770_000_000))
             .unwrap();
-        index.refresh_paths(&[first], &options).unwrap();
+        let mut parents = vec![
+            index.entries[first_id].parent,
+            index.entries[second_id].parent,
+        ];
+        parents.sort_unstable();
+        assert_eq!(
+            index
+                .refresh_changes_with_impact(
+                    &[Change {
+                        path: first,
+                        kind: ChangeKind::Modified,
+                    }],
+                    &options,
+                )
+                .unwrap(),
+            ChangeImpact::Parents(parents)
+        );
         assert_eq!(index.entries[first_id].size, 8192);
         assert_eq!(index.entries[second_id].size, 8192);
         assert_eq!(index.entries[first_id].modified, 1_770_000_000);
