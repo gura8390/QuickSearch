@@ -3,6 +3,7 @@
 //! notification fence. Late events remain in this same feed until acknowledged.
 use crate::{
     engine::{Index, ScanOptions},
+    ntfs::JournalCursor,
     watch::{self, Change, ChangeBatch, ChangeKind, WatchError},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,6 +27,7 @@ const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UI_BYTES: usize = 32 * 1024;
 const RPC_TIMEOUT_MS: u32 = 3000;
+const STARTUP_RECEIPT: &str = "startup-snapshot.json";
 
 fn event_name(pid: u32, nonce: &str) -> String {
     let token: String = nonce.chars().filter(char::is_ascii_hexdigit).collect();
@@ -202,6 +204,20 @@ pub struct SnapshotReceipt {
     pub ui_state: serde_json::Value,
     pub fast_resume: bool,
     pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StartupReceipt {
+    schema: String,
+    scope_key: String,
+    database: DatabaseFingerprint,
+    cursors: Vec<JournalCursor>,
+    prepared_name_bytes: Option<u64>,
+}
+
+pub struct DurableSnapshot {
+    pub index: Index,
+    pub cursors: Vec<JournalCursor>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResumeHint {
@@ -765,6 +781,7 @@ impl HostFeed {
             hint: None,
             batch: None,
             receipt: None,
+            monitor_ready: None,
             error: None,
         };
         let result = (|| -> Result<()> {
@@ -799,6 +816,21 @@ impl HostFeed {
                         hint.reason = state.reason.clone();
                     }
                     response.hint = Some(hint);
+                }
+                Operation::MonitorReady => {
+                    let state = self
+                        .state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("后台恢复锁不可用"))?;
+                    response.monitor_ready = Some(
+                        state.enabled
+                            && state.healthy
+                            && state.overflows == 0
+                            && state
+                                .roots
+                                .iter()
+                                .all(|root| state.watched.get(root) == Some(&true)),
+                    );
                 }
                 Operation::Poll => {
                     response.batch = Some(
@@ -867,6 +899,7 @@ impl HostFeed {
 enum Operation {
     Hello,
     ResumeValidity,
+    MonitorReady,
     Poll,
     Ack {
         seq: u64,
@@ -897,6 +930,8 @@ struct Response {
     hint: Option<ResumeHint>,
     batch: Option<WireBatch>,
     receipt: Option<SnapshotReceipt>,
+    #[serde(default)]
+    monitor_ready: Option<bool>,
     error: Option<String>,
 }
 struct Client {
@@ -954,6 +989,14 @@ impl ResumeClient {
             .unwrap_or_else(|e| e.into_inner())
             .hint
             .clone()
+    }
+    pub fn startup_monitor_ready(&self) -> Result<bool> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("恢复客户端锁不可用"))?
+            .request(Operation::MonitorReady)?
+            .monitor_ready
+            .context("后台未确认监测范围")
     }
     /// Recheck host eligibility after the worker has attached its journal.
     pub fn confirm_loaded_snapshot(&self, snapshot: LoadedHandoff) -> Result<Option<Index>> {
@@ -1052,6 +1095,7 @@ impl Client {
 
 pub struct LoadedHandoff {
     index: Index,
+    pub startup_cursors: Vec<JournalCursor>,
     // Keep Windows deny-write/delete sharing through the validity recheck.
     _guard: File,
 }
@@ -1091,25 +1135,107 @@ pub fn load_handoff_snapshot(
     };
     let (mut guard, actual) = open_snapshot(&path)?;
     ensure!(actual == expected, "索引文件与休眠收据不符，必须重新校准");
+    let startup_cursors = path
+        .parent()
+        .and_then(|dir| read_startup_receipt(dir, options).ok().flatten())
+        .filter(|receipt| receipt.database == actual)
+        .map_or_else(Vec::new, |receipt| receipt.cursors);
+    let index = load_pinned_index(&path, &mut guard, &expected, prepared_name_bytes)
+        .context("休眠索引验证失败")?;
+    Ok(Some(LoadedHandoff {
+        index,
+        startup_cursors,
+        _guard: guard,
+    }))
+}
+
+fn load_pinned_index(
+    path: &Path,
+    guard: &mut File,
+    expected: &DatabaseFingerprint,
+    prepared_name_bytes: Option<u64>,
+) -> Result<Index> {
     guard.rewind()?;
     // A Windows guard opened with read sharing blocks writes and replacement.
     // Open a separate cursor only while this guard pins the same file identity.
     let verifier = if cfg!(windows)
         && prepared_name_bytes.is_some()
         && expected.bytes >= 64 * 1024 * 1024
-        && let Ok((mut file, second)) = open_snapshot(&path)
+        && let Ok((mut file, second)) = open_snapshot(path)
     {
-        ensure!(second == expected, "休眠索引的第二个读取句柄身份不符");
+        ensure!(&second == expected, "快照的第二个读取句柄身份不符");
         file.rewind()?;
         Some(file)
     } else {
         None
     };
-    let index = Index::load_hibernation(&mut guard, prepared_name_bytes, verifier)
-        .context("休眠索引验证失败")?;
-    Ok(Some(LoadedHandoff {
+    Index::load_hibernation(guard, prepared_name_bytes, verifier)
+}
+
+fn read_startup_receipt(data_dir: &Path, options: &ScanOptions) -> Result<Option<StartupReceipt>> {
+    let receipt: StartupReceipt = match read_json(&data_dir.join(STARTUP_RECEIPT)) {
+        Ok(receipt) => receipt,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    ensure!(
+        receipt.schema == "wanwu.startup-snapshot.v1"
+            && receipt.scope_key == scope_key(options)?
+            && !receipt.cursors.is_empty()
+            && receipt.cursors.len() <= 26,
+        "启动快照收据或索引范围无效"
+    );
+    Ok(Some(receipt))
+}
+
+/// Persist a lower bound from the last proven index build/replay. A cursor
+/// sampled while saving or exiting cannot prove the index saw those changes.
+pub fn save_startup_receipt(
+    data_dir: &Path,
+    options: &ScanOptions,
+    cursors: &[JournalCursor],
+    prepared_name_bytes: Option<u64>,
+) -> Result<()> {
+    if cursors.is_empty() {
+        return Ok(());
+    }
+    let (_guard, database) = open_snapshot(&data_dir.join("index.db"))?;
+    write_json(
+        &data_dir.join(STARTUP_RECEIPT),
+        &StartupReceipt {
+            schema: "wanwu.startup-snapshot.v1".into(),
+            scope_key: scope_key(options)?,
+            database,
+            cursors: cursors.to_vec(),
+            prepared_name_bytes,
+        },
+    )
+}
+
+/// Validate the persisted payload. A new host must also replay every saved
+/// volume from its lower bound before publishing this Index to users.
+pub fn load_startup_snapshot(
+    data_dir: &Path,
+    options: &ScanOptions,
+) -> Result<Option<DurableSnapshot>> {
+    let Some(receipt) = read_startup_receipt(data_dir, options)? else {
+        return Ok(None);
+    };
+    let path = data_dir.join("index.db");
+    let (mut guard, actual) = open_snapshot(&path)?;
+    ensure!(actual == receipt.database, "启动快照文件与收据不符");
+    let index = load_pinned_index(&path, &mut guard, &actual, receipt.prepared_name_bytes)
+        .context("启动快照验证失败")?;
+    ensure!(index.stats.errors == 0, "启动快照含索引诊断错误");
+    Ok(Some(DurableSnapshot {
         index,
-        _guard: guard,
+        cursors: receipt.cursors,
     }))
 }
 pub struct RemoteWatcher {
@@ -1696,5 +1822,48 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let (_, third) = open_snapshot(&path).unwrap();
         assert_ne!(second, third);
+    }
+
+    #[test]
+    fn durable_snapshot_requires_matching_scope_and_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let options = ScanOptions {
+            roots: vec!["C:\\".into()],
+            excluded: vec![temp.path().to_owned()],
+            include_hidden: true,
+        };
+        let database = temp.path().join("index.db");
+        Index::empty().save(&database).unwrap();
+        assert!(
+            load_startup_snapshot(temp.path(), &options)
+                .unwrap()
+                .is_none()
+        );
+
+        let cursors = [JournalCursor {
+            drive: 'C',
+            volume_serial: 1,
+            journal_id: 2,
+            next_usn: 4096,
+        }];
+        save_startup_receipt(temp.path(), &options, &cursors, None).unwrap();
+        let loaded = load_startup_snapshot(temp.path(), &options)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.cursors, cursors);
+        assert!(loaded.index.entries().is_empty());
+
+        let changed = ScanOptions {
+            include_hidden: false,
+            ..options.clone()
+        };
+        assert!(load_startup_snapshot(temp.path(), &changed).is_err());
+        OpenOptions::new()
+            .append(true)
+            .open(database)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert!(load_startup_snapshot(temp.path(), &options).is_err());
     }
 }

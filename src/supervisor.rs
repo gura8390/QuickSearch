@@ -148,6 +148,7 @@ pub fn notify_host(message: u32, value: isize) {
 pub struct UiSession {
     pub query: String,
     pub filter: usize,
+    pub category: Option<crate::search_category::SearchCategory>,
     pub sort: usize,
     pub selected_path_utf16: Option<Vec<u16>>,
     pub top_row: usize,

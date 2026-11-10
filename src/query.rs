@@ -21,6 +21,7 @@ const MAX_GROUP_DEPTH: usize = 64;
 pub enum SortOrder {
     #[default]
     Name,
+    Preferred,
     Path,
     Size,
     Modified,
@@ -119,6 +120,7 @@ enum Expr {
 enum Term {
     Text(Target, Matcher),
     Extensions(Vec<Matcher>),
+    AsciiExtension { suffix: String, sensitive: bool },
     IsDirectory(bool),
     Size(NumberRange),
     Modified(NumberRange),
@@ -534,6 +536,23 @@ fn parse_term_depth(
                         Matcher::literal(extension, options.case_sensitive, true)
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if let [
+                    Matcher::Literal {
+                        text,
+                        ascii: true,
+                        ascii_folding_only,
+                        sensitive,
+                        ..
+                    },
+                ] = extensions.as_slice()
+                    && (*sensitive || *ascii_folding_only)
+                    && !text.contains('.')
+                {
+                    return Ok(Expr::Term(Term::AsciiExtension {
+                        suffix: format!(".{text}"),
+                        sensitive: *sensitive,
+                    }));
+                }
                 return Ok(Expr::Term(Term::Extensions(extensions)));
             }
             "path" | "name" => {
@@ -936,6 +955,22 @@ fn has_modified_predicate(expression: &Expr) -> bool {
     }
 }
 
+fn has_text_predicate(expression: &Expr) -> bool {
+    match expression {
+        Expr::Term(Term::Text(Target::Name | Target::FullPath, _)) => true,
+        Expr::And(items) | Expr::Or(items) => items.iter().any(has_text_predicate),
+        _ => false,
+    }
+}
+
+fn effective_sort(expression: &Expr, options: &SearchOptions) -> SearchOptions {
+    let mut options = options.clone();
+    if options.sort == SortOrder::Preferred && !has_text_predicate(expression) {
+        options.sort = SortOrder::Name;
+    }
+    options
+}
+
 struct Candidate<'a> {
     index: &'a Index,
     names: &'a str,
@@ -986,6 +1021,15 @@ impl Candidate<'_> {
                     .is_some_and(|(_, extension)| {
                         extensions.iter().any(|matcher| matcher.matches(extension))
                     }),
+                Term::AsciiExtension { suffix, sensitive } => {
+                    let name = entry_name(self.index, self.names, self.id).as_bytes();
+                    let suffix = suffix.as_bytes();
+                    if *sensitive {
+                        name.ends_with(suffix)
+                    } else {
+                        name[name.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix)
+                    }
+                }
                 Term::IsDirectory(expected) => {
                     (self.index.entries[self.id].attributes & DIRECTORY != 0) == *expected
                 }
@@ -1057,6 +1101,130 @@ fn entry_name<'a>(index: &Index, names: &'a str, id: usize) -> &'a str {
     &names[start..start + entry.name_len as usize]
 }
 
+fn name_parts(name: &str, attributes: u32) -> (&str, &str) {
+    if attributes & DIRECTORY == 0
+        && let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !extension.is_empty()
+    {
+        (stem, extension)
+    } else {
+        (name, "")
+    }
+}
+
+fn result_kind(extension: &str, attributes: u32) -> u8 {
+    if attributes & DIRECTORY != 0 {
+        return 3;
+    }
+    let mut lower = [0; 8];
+    let Some(lower) = lower.get_mut(..extension.len()) else {
+        return 2;
+    };
+    lower.copy_from_slice(extension.as_bytes());
+    lower.make_ascii_lowercase();
+    match &*lower {
+        b"exe" => 0,
+        b"pdf" | b"doc" | b"docx" | b"docm" | b"rtf" | b"odt" | b"xls" | b"xlsx" | b"xlsm"
+        | b"ods" | b"csv" | b"ppt" | b"pptx" | b"odp" | b"txt" | b"log" | b"md" | b"markdown"
+        | b"epub" | b"wps" | b"et" | b"dps" => 1,
+        _ => 2,
+    }
+}
+
+fn natural_unicode_cmp(left: &str, right: &str) -> Ordering {
+    let mut left = left.chars().flat_map(char::to_lowercase).peekable();
+    let mut right = right.chars().flat_map(char::to_lowercase).peekable();
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                while left.next_if_eq(&'0').is_some() {}
+                while right.next_if_eq(&'0').is_some() {}
+                let mut digits = Ordering::Equal;
+                loop {
+                    let a = left.peek().filter(|c| c.is_ascii_digit());
+                    let b = right.peek().filter(|c| c.is_ascii_digit());
+                    match (a, b) {
+                        (Some(a), Some(b)) => {
+                            digits = digits.then(a.cmp(b));
+                            left.next();
+                            right.next();
+                        }
+                        (Some(_), None) => return Ordering::Greater,
+                        (None, Some(_)) => return Ordering::Less,
+                        (None, None) => break,
+                    }
+                }
+                if digits.is_ne() {
+                    return digits;
+                }
+            }
+            (Some(a), Some(b)) if a == b => {
+                left.next();
+                right.next();
+            }
+            (a, b) => return a.cmp(&b),
+        }
+    }
+}
+
+fn natural_cmp(mut left: &str, mut right: &str) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
+    loop {
+        let (Some(&a), Some(&b)) = (left.as_bytes().first(), right.as_bytes().first()) else {
+            return left.len().cmp(&right.len());
+        };
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let length = |s: &str| {
+                s.bytes()
+                    .position(|byte| !byte.is_ascii_digit())
+                    .unwrap_or(s.len())
+            };
+            let (a, a_rest) = left.split_at(length(left));
+            let (b, b_rest) = right.split_at(length(right));
+            let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+            if order.is_ne() {
+                return order;
+            }
+            (left, right) = (a_rest, b_rest);
+        } else if a.is_ascii() && b.is_ascii() {
+            let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if order.is_ne() {
+                return order;
+            }
+            (left, right) = (&left[1..], &right[1..]);
+        } else {
+            return natural_unicode_cmp(left, right);
+        }
+    }
+}
+
+fn compare_names(index: &Index, names: &str, a: usize, b: usize, preferred: bool) -> Ordering {
+    let (left, right) = (&index.entries[a], &index.entries[b]);
+    let (left_name, right_name) = (entry_name(index, names, a), entry_name(index, names, b));
+    let (left_stem, left_ext) = name_parts(left_name, left.attributes);
+    let (right_stem, right_ext) = name_parts(right_name, right.attributes);
+    let stem = || natural_cmp(left_stem, right_stem);
+    let newest = || right.modified.cmp(&left.modified);
+    let kinds =
+        || result_kind(left_ext, left.attributes).cmp(&result_kind(right_ext, right.attributes));
+    let ordering = if preferred {
+        kinds().then_with(|| {
+            if left.attributes & DIRECTORY != 0 {
+                newest().then_with(stem)
+            } else {
+                stem().then_with(newest)
+            }
+        })
+    } else {
+        stem().then_with(kinds).then_with(newest)
+    };
+    ordering.then_with(|| insensitive_cmp(left_name, right_name))
+}
+
 fn path_chars<'a>(index: &'a Index, names: &'a str, id: usize) -> impl Iterator<Item = char> + 'a {
     let parent = index.parent_path(id);
     let separator = if !parent.is_empty() && !parent.ends_with(['\\', '/']) {
@@ -1073,9 +1241,9 @@ fn path_chars<'a>(index: &'a Index, names: &'a str, id: usize) -> impl Iterator<
 fn compare_ids(index: &Index, names: &str, left: u32, right: u32, sort: SortOrder) -> Ordering {
     let (a, b) = (left as usize, right as usize);
     let ordering = match sort {
-        // The shared name tie-breaker below is already the primary Name
-        // ordering. Starting equal avoids recomputing it when names fold equal.
-        SortOrder::Name => Ordering::Equal,
+        SortOrder::Name | SortOrder::Preferred => {
+            compare_names(index, names, a, b, sort == SortOrder::Preferred)
+        }
         SortOrder::Path => path_chars(index, names, a)
             .flat_map(char::to_lowercase)
             .cmp(path_chars(index, names, b).flat_map(char::to_lowercase)),
@@ -1083,7 +1251,13 @@ fn compare_ids(index: &Index, names: &str, left: u32, right: u32, sort: SortOrde
         SortOrder::Modified => index.entries[a].modified.cmp(&index.entries[b].modified),
     };
     ordering
-        .then_with(|| insensitive_cmp(entry_name(index, names, a), entry_name(index, names, b)))
+        .then_with(|| {
+            if matches!(sort, SortOrder::Name | SortOrder::Preferred) {
+                Ordering::Equal
+            } else {
+                insensitive_cmp(entry_name(index, names, a), entry_name(index, names, b))
+            }
+        })
         .then_with(|| insensitive_cmp(index.parent_path(a), index.parent_path(b)))
         .then_with(|| entry_name(index, names, a).cmp(entry_name(index, names, b)))
         .then_with(|| left.cmp(&right))
@@ -1095,24 +1269,37 @@ pub(crate) fn compare_name_ids(index: &Index, left: u32, right: u32) -> Ordering
     compare_ids(index, index.names.as_str(), left, right, SortOrder::Name)
 }
 
-// UTF-8 preserves Unicode scalar order. Zero padding preserves the order of
-// shorter names because validated filenames contain no NUL. A prefix can end
-// inside a code point: only unequal byte prefixes decide; all collisions use
-// the full, unchanged comparator, including every deterministic tie breaker.
-pub(crate) fn name_prefix_key(name: &str) -> u64 {
+// A digit marker keeps its position among non-digits and makes any two
+// numeric runs with the same preceding text defer to the full comparator.
+pub(crate) fn name_prefix_key(name: &str, attributes: u32) -> u64 {
+    stem_prefix_key(name_parts(name, attributes).0)
+}
+
+fn stem_prefix_key(name: &str) -> u64 {
     // Only the bytes capable of contributing to this key need the ASCII test.
     // ASCII after/before Unicode is not approximated: a non-ASCII byte in the
     // first eight raw bytes keeps the original scalar-lowercase path below.
     let head = &name.as_bytes()[..name.len().min(8)];
     if head.is_ascii() {
         let mut prefix = [0u8; 8];
-        prefix[..head.len()].copy_from_slice(head);
+        let take = head
+            .iter()
+            .position(u8::is_ascii_digit)
+            .unwrap_or(head.len());
+        prefix[..take].copy_from_slice(&head[..take]);
+        if take < head.len() {
+            prefix[take] = b'0';
+        }
         prefix.make_ascii_lowercase();
         return u64::from_be_bytes(prefix);
     }
     let mut prefix = [0u8; 8];
     let mut used = 0usize;
     for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_digit() {
+            prefix[used] = b'0';
+            break;
+        }
         let mut bytes = [0u8; 4];
         let encoded = ch.encode_utf8(&mut bytes).as_bytes();
         let take = encoded.len().min(prefix.len() - used);
@@ -1136,16 +1323,6 @@ pub(crate) fn compare_name_ids_keyed(
         if order.is_ne() {
             return order;
         }
-    }
-    let (a, b) = (left as usize, right as usize);
-    let (left_entry, right_entry) = (&index.entries[a], &index.entries[b]);
-    if left_entry.name_start == right_entry.name_start
-        && left_entry.name_len == right_entry.name_len
-    {
-        // Exact shared spans contain identical raw and folded names. Keep
-        // parent ordering and the final ID tie without re-reading the name.
-        return insensitive_cmp(index.parent_path(a), index.parent_path(b))
-            .then_with(|| left.cmp(&right));
     }
     compare_name_ids(index, left, right)
 }
@@ -1211,7 +1388,8 @@ pub fn search_reference(
 ) -> Result<SearchResult> {
     let started = Instant::now();
     let expression = parse_expression(index, text, options)?;
-    search_reference_parsed(index, expression, options, limit, started)
+    let options = effective_sort(&expression, options);
+    search_reference_parsed(index, expression, &options, limit, started)
 }
 
 fn search_reference_parsed(
@@ -1306,10 +1484,47 @@ pub fn search_with_parent_scope(
     options: &SearchOptions,
     limit: usize,
 ) -> Result<(SearchResult, SearchRefreshScope)> {
+    search_with_exe_scope(index, text, options, ExeScope::Any, limit)
+}
+
+#[derive(Clone, Copy)]
+pub enum ExeScope {
+    Any,
+    Only,
+    Exclude,
+}
+
+/// The visible EXE/other-file categories constrain the parsed expression.
+/// They do not change user text, operator precedence or regex interpretation.
+pub fn search_with_exe_scope(
+    index: &Index,
+    text: &str,
+    options: &SearchOptions,
+    scope: ExeScope,
+    limit: usize,
+) -> Result<(SearchResult, SearchRefreshScope)> {
     // Pool creation is deliberately inside the first request's timing. Nothing
     // is sorted or warmed during database loading or the ready handshake.
     let started = Instant::now();
-    let expression = parse_expression(index, text, options)?;
+    let mut expression = parse_expression(index, text, options)?;
+    let mut options = effective_sort(&expression, options);
+    if !matches!(scope, ExeScope::Any) {
+        options.files_only = true;
+        let exe = Expr::Term(Term::AsciiExtension {
+            suffix: ".exe".into(),
+            sensitive: false,
+        });
+        let filter = if matches!(scope, ExeScope::Only) {
+            exe
+        } else {
+            Expr::Not(Box::new(exe))
+        };
+        expression = if matches!(expression, Expr::All) {
+            filter
+        } else {
+            Expr::And(vec![filter, expression])
+        };
+    }
     let parent = required_parent(&expression);
     let refresh_scope = if has_modified_predicate(&expression) {
         SearchRefreshScope::Dynamic
@@ -1320,11 +1535,11 @@ pub fn search_with_parent_scope(
     };
     if let Some(parent) = parent
         && let Some(result) =
-            search_exact_parent(index, &expression, parent, options, limit, started)?
+            search_exact_parent(index, &expression, parent, &options, limit, started)?
     {
         return Ok((result, refresh_scope));
     }
-    let result = search_general(index, expression, options, limit, started)?;
+    let result = search_general(index, expression, &options, limit, started)?;
     Ok((result, refresh_scope))
 }
 
@@ -1401,6 +1616,24 @@ fn search_general(
     started: Instant,
 ) -> Result<SearchResult> {
     if let Some(pool) = crate::parallel::pool(index.entries.len()) {
+        if options.sort == SortOrder::Name
+            && (1..=MAX_TYPED_PREFIX).contains(&limit)
+            && limit < index.entries.len()
+            && let Some(kind) = bounded_type(&expression, options)
+        {
+            let prefix = match index
+                .typed_name_prefix()
+                .filter(|cached| cached.limit >= limit)
+            {
+                Some(cached) => cached,
+                None => {
+                    let prefix = Arc::new(pool.install(|| build_typed_name_prefix(index, limit))?);
+                    index.publish_typed_name_prefix(Arc::clone(&prefix));
+                    prefix
+                }
+            };
+            return Ok(prefix.result(kind, limit, started));
+        }
         return pool.install(|| search_parallel(index, expression, options, limit, started));
     }
     const SPARSE_LIMIT: usize = 4096;
@@ -1545,6 +1778,39 @@ fn search_parallel(
         });
     }
     let cap = limit.min(index.entries.len());
+    if complete_empty_name_result(&expression, options, cap, index.entries.len())
+        && !index.has_name_order()
+    {
+        // Every live entry matches. Validate the source before the cold sort,
+        // then share its new immutable order without a redundant bitmap and
+        // random walk over the sorted IDs.
+        let chunk_len = index
+            .entries
+            .len()
+            .div_ceil(crate::parallel::scan_tasks_for(index.entries.len()));
+        let total = index
+            .entries
+            .par_chunks(chunk_len)
+            .map(|chunk| {
+                let mut total = 0;
+                for entry in chunk {
+                    if entry.attributes & DELETED == 0 {
+                        check_live_entry(index, entry)?;
+                        total += 1;
+                    }
+                }
+                Ok::<_, anyhow::Error>(total)
+            })
+            .try_reduce(|| 0usize, |left, right| Ok(left + right))?;
+        let order = index.name_order_snapshot()?;
+        if order.dirty_ids.is_empty() && order.base.len() == total {
+            return Ok(SearchResult {
+                ids: order.base,
+                total,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+    }
     // Only this optimized path prepares an optional candidate upper bound.
     // Building the table is inside the real request's elapsed time; empty,
     // complex and explicitly scoped terms do not touch its lazy constructor.
@@ -1593,8 +1859,15 @@ fn simple_name_gram_mask(expression: &Expr) -> Option<u64> {
 }
 
 fn prepare_name_filter<'a>(index: &'a Index, expression: &Expr) -> Option<NameFilter<'a>> {
-    let required = simple_name_gram_mask(expression)?;
-    let grams = index.name_gram_snapshot()?;
+    let (grams, required) = if let Expr::Term(Term::AsciiExtension { suffix, .. }) = expression {
+        (
+            index.existing_name_gram()?,
+            crate::name_gram::query_mask(suffix)?,
+        )
+    } else {
+        let required = simple_name_gram_mask(expression)?;
+        (index.name_gram_snapshot()?, required)
+    };
     // A missing/unsupported cache is merely an optimization miss. Keep the
     // complete original scan rather than risking a stale range or lost IDs.
     if grams.len() != index.entries.len() {
@@ -1613,25 +1886,174 @@ fn checked_candidate<'a>(
     if entry.attributes & DELETED != 0 {
         return Ok(None);
     }
-    let start = entry.name_start as usize;
-    let end = start
-        .checked_add(entry.name_len as usize)
-        .context("索引文件名边界溢出。")?;
-    let names = index.names.as_str();
-    if names.get(start..end).is_none() || entry.parent as usize >= index.directories.len() {
-        bail!("索引文件名或父目录边界损坏。");
-    }
+    check_live_entry(index, entry)?;
     let directory = entry.attributes & DIRECTORY != 0;
     if (options.files_only && directory) || (options.folders_only && !directory) {
         return Ok(None);
     }
     Ok(Some(Candidate {
         index,
-        names,
+        names: index.names.as_str(),
         id,
         full_path: scratch,
         has_path: false,
     }))
+}
+
+#[inline]
+fn check_live_entry(index: &Index, entry: &crate::engine::Entry) -> Result<()> {
+    let start = entry.name_start as usize;
+    let end = start
+        .checked_add(entry.name_len as usize)
+        .context("索引文件名边界溢出。")?;
+    if index.names.get(start..end).is_none() || entry.parent as usize >= index.directories.len() {
+        bail!("索引文件名或父目录边界损坏。");
+    }
+    Ok(())
+}
+
+const MAX_TYPED_PREFIX: usize = 1024;
+
+enum BoundedType {
+    All,
+    Directory(bool),
+}
+
+fn bounded_type(expression: &Expr, options: &SearchOptions) -> Option<BoundedType> {
+    let selected = match (options.files_only, options.folders_only) {
+        (false, false) => None,
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (true, true) => return None,
+    };
+    match expression {
+        Expr::All => Some(selected.map_or(BoundedType::All, BoundedType::Directory)),
+        Expr::Term(Term::IsDirectory(dir)) if selected.is_none_or(|s| s == *dir) => {
+            Some(BoundedType::Directory(*dir))
+        }
+        _ => None,
+    }
+}
+
+/// A single validated scan yields the exact bounded Name prefixes of each
+/// type. The union of the two prefixes contains the global prefix. Small
+/// shared results are invalidated when a live entry or its ordering changes.
+#[derive(Debug)]
+pub(crate) struct TypedNamePrefix {
+    pub(crate) limit: usize,
+    by_kind: [Arc<Vec<u32>>; 2],
+    all: Arc<Vec<u32>>,
+    totals: [usize; 2],
+}
+
+impl TypedNamePrefix {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        (self.all.capacity() + self.by_kind.iter().map(|ids| ids.capacity()).sum::<usize>()) * 4
+    }
+
+    fn result(&self, kind: BoundedType, limit: usize, started: Instant) -> SearchResult {
+        let (ids, total) = match kind {
+            BoundedType::All => (&self.all, self.totals.iter().sum()),
+            BoundedType::Directory(dir) => {
+                let slot = usize::from(dir);
+                (&self.by_kind[slot], self.totals[slot])
+            }
+        };
+        SearchResult {
+            ids: if ids.len() <= limit {
+                Arc::clone(ids)
+            } else {
+                Arc::new(ids[..limit].to_vec())
+            },
+            total,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+#[inline]
+fn add_top_k(
+    ids: &mut Vec<u32>,
+    id: u32,
+    cap: usize,
+    bounded: bool,
+    compare: &impl Fn(u32, u32) -> Ordering,
+) {
+    if ids.len() < cap {
+        ids.push(id);
+        if bounded && ids.len() == cap {
+            for root in (0..ids.len() / 2).rev() {
+                heap_sift_down(ids, root, compare);
+            }
+        }
+    } else if compare(id, ids[0]).is_lt() {
+        ids[0] = id;
+        heap_sift_down(ids, 0, compare);
+    }
+}
+
+fn finalize_top_k(ids: &mut Vec<u32>, cap: usize, compare: impl Fn(u32, u32) -> Ordering + Sync) {
+    if ids.len() > cap {
+        ids.select_nth_unstable_by(cap, |a, b| compare(*a, *b));
+        ids.truncate(cap);
+    }
+    crate::parallel::sort_unstable_by(ids, |a, b| compare(*a, *b));
+}
+
+fn build_typed_name_prefix(index: &Index, limit: usize) -> Result<TypedNamePrefix> {
+    let keys = index.name_prefix_keys();
+    let compare = |a, b| compare_name_ids_keyed(index, keys, a, b);
+    let chunk_len = index
+        .entries
+        .len()
+        .div_ceil(crate::parallel::scan_tasks_for(index.entries.len()));
+    let chunks: Result<Vec<_>> = index
+        .entries
+        .par_chunks(chunk_len)
+        .enumerate()
+        .map(|(chunk, entries)| {
+            let cap = limit.min(entries.len());
+            let mut ids = [Vec::with_capacity(cap), Vec::with_capacity(cap)];
+            let mut totals = [0usize; 2];
+            for (offset, entry) in entries.iter().enumerate() {
+                if entry.attributes & DELETED != 0 {
+                    continue;
+                }
+                check_live_entry(index, entry)?;
+                let kind = usize::from(entry.is_dir());
+                totals[kind] += 1;
+                add_top_k(
+                    &mut ids[kind],
+                    (chunk * chunk_len + offset) as u32,
+                    cap,
+                    cap < entries.len(),
+                    &compare,
+                );
+            }
+            Ok((ids, totals))
+        })
+        .collect();
+    let mut totals = [0usize; 2];
+    let mut groups = [Vec::new(), Vec::new()];
+    for (mut ids, counts) in chunks? {
+        for i in 0..2 {
+            groups[i].append(&mut ids[i]);
+            totals[i] += counts[i];
+        }
+    }
+    // Store compact output only. The chunk heaps are temporary allocations.
+    let by_kind = groups.map(|mut ids| {
+        finalize_top_k(&mut ids, limit, compare);
+        Arc::new(ids.as_slice().to_vec())
+    });
+    let mut all: Vec<_> = by_kind.iter().flat_map(|ids| ids.iter().copied()).collect();
+    finalize_top_k(&mut all, limit, compare);
+    Ok(TypedNamePrefix {
+        limit,
+        by_kind,
+        all: Arc::new(all.as_slice().to_vec()),
+        totals,
+    })
 }
 
 fn parallel_top_k(
@@ -1685,17 +2107,7 @@ fn parallel_top_k(
                     return Ok(());
                 }
                 let id = id as u32;
-                if ids.len() < chunk_cap {
-                    ids.push(id);
-                    if bounded && ids.len() == chunk_cap {
-                        for root in (0..ids.len() / 2).rev() {
-                            heap_sift_down(&mut ids, root, &compare);
-                        }
-                    }
-                } else if compare(id, ids[0]).is_lt() {
-                    ids[0] = id;
-                    heap_sift_down(&mut ids, 0, &compare);
-                }
+                add_top_k(&mut ids, id, chunk_cap, bounded, &compare);
                 Ok(())
             };
             if let Some(filter) = name_filter {
@@ -1717,11 +2129,7 @@ fn parallel_top_k(
     for (mut local, _) in chunks {
         ids.append(&mut local);
     }
-    if ids.len() > cap {
-        ids.select_nth_unstable_by(cap, |a, b| compare(*a, *b));
-        ids.truncate(cap);
-    }
-    crate::parallel::sort_unstable_by(&mut ids, |a, b| compare(*a, *b));
+    finalize_top_k(&mut ids, cap, compare);
     Ok((ids, total))
 }
 
@@ -1800,14 +2208,12 @@ fn parallel_name_order(
     let keys = index.name_prefix_keys();
     let compare = |a, b| compare_name_ids_keyed(index, keys, a, b);
     let order = index.name_order_snapshot()?;
+    // checked_candidate sets these bits only for live, validated IDs; the
+    // shared Index cannot change during the sorted pass.
     let matched = |id: u32| {
         words
             .get(id as usize / 64)
             .is_some_and(|word| word & (1u64 << (id % 64)) != 0)
-            && index
-                .entries
-                .get(id as usize)
-                .is_some_and(|entry| entry.attributes & DELETED == 0)
     };
     if let Some(ids) =
         shared_complete_name_result(expression, options, cap, total, &order, &matched)
@@ -1896,11 +2302,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ascii_prefix_fast_path_preserves_every_key_byte_against_old_char_loop() {
-        fn old_char_reference(name: &str) -> u64 {
+    fn exe_category_intersects_or_regex_and_file_type() {
+        let mut index = Index::empty();
+        index.directories =
+            crate::directory_pool::DirectoryPool::from_strings(vec!["root".into()]).unwrap();
+        for (name, attributes) in [
+            ("目标.EXE", 0),
+            ("目标.txt", 0),
+            ("目标.exe", DIRECTORY),
+            ("关联.exe", 0),
+            ("关联.txt", 0),
+        ] {
+            let name_start = index.names.len() as u32;
+            index.names.push_str(name);
+            index.entries.push(crate::engine::Entry {
+                name_start,
+                name_len: name.len() as u32,
+                parent: 0,
+                attributes,
+                size: 0,
+                modified: 0,
+            });
+        }
+        let collect = |text, options: &SearchOptions, scope| {
+            let (results, _) =
+                search_with_exe_scope(&index, text, options, scope, usize::MAX).unwrap();
+            let mut ids = results.ids.as_ref().clone();
+            ids.sort_unstable();
+            ids
+        };
+        let options = SearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(collect("目标|关联", &options, ExeScope::Only), [0, 3]);
+        assert_eq!(collect("目标|关联", &options, ExeScope::Exclude), [1, 4]);
+        assert!(collect("folder:", &options, ExeScope::Only).is_empty());
+        let options = SearchOptions {
+            regex: true,
+            ..options
+        };
+        assert_eq!(collect("^目标", &options, ExeScope::Only), [0]);
+    }
+
+    #[test]
+    fn ascii_prefix_fast_path_matches_folded_prefix_until_first_digit() {
+        fn folded_reference(name: &str) -> u64 {
             let mut prefix = [0u8; 8];
             let mut used = 0usize;
             for ch in name.chars().flat_map(char::to_lowercase) {
+                if ch.is_ascii_digit() {
+                    prefix[used] = b'0';
+                    break;
+                }
                 let mut bytes = [0u8; 4];
                 let encoded = ch.encode_utf8(&mut bytes).as_bytes();
                 let take = encoded.len().min(prefix.len() - used);
@@ -1914,7 +2368,7 @@ mod tests {
         }
 
         let check = |name: &str| {
-            assert_eq!(name_prefix_key(name), old_char_reference(name), "{name:?}");
+            assert_eq!(stem_prefix_key(name), folded_reference(name), "{name:?}");
         };
         // Every ASCII byte (including NUL/control/DEL) at every key position,
         // plus every shorter padded prefix. The key helper accepts &str;
@@ -1966,11 +2420,11 @@ mod tests {
         }
         check(&format!("ABCDEFGH{}", "İé😀".repeat(64)));
         assert_eq!(
-            name_prefix_key("IKS"),
+            stem_prefix_key("IKS"),
             u64::from_be_bytes([b'i', b'k', b's', 0, 0, 0, 0, 0])
         );
         assert_eq!(
-            name_prefix_key("ABCDEFGHİ"),
+            stem_prefix_key("ABCDEFGHİ"),
             u64::from_be_bytes(*b"abcdefgh")
         );
     }
@@ -2225,6 +2679,141 @@ mod tests {
     }
 
     #[test]
+    fn shared_type_prefix_survives_live_folder_move_and_type_change() {
+        use crate::engine::{Entry, IndexStats, ScanOptions};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().to_owned();
+        let old = root.join("a-folder");
+        let new = root.join("b-folder");
+        let ordinary_file = root.join("filler.txt");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(&ordinary_file, b"filler").unwrap();
+        let options = ScanOptions {
+            roots: vec![root.clone()],
+            excluded: Vec::new(),
+            include_hidden: true,
+        };
+        let filler = Entry {
+            name_start: 0,
+            name_len: 10,
+            parent: 0,
+            attributes: 0,
+            size: 5,
+            modified: 1,
+        };
+        let count = crate::parallel::MIN_PARALLEL_ENTRIES;
+        let mut entries = vec![filler; count];
+        entries.push(Entry {
+            name_start: 10,
+            name_len: 8,
+            attributes: DIRECTORY,
+            size: 0,
+            ..filler
+        });
+        let mut index = Index::from_parts(
+            entries,
+            "filler.txta-folder".to_owned(),
+            vec![root.to_string_lossy().into_owned()],
+            IndexStats {
+                files: count as u64,
+                folders: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options_search = SearchOptions::default();
+        let all = assert_matches_reference(&index, "", &options_search, 3);
+        let first = assert_matches_reference(&index, "folder:", &options_search, 3);
+        let second = search(&index, "folder:", &options_search, 3).unwrap();
+        assert_eq!(first.total, 1);
+        assert!(Arc::ptr_eq(&first.ids, &second.ids));
+        assert_eq!(index.name(first.ids[0] as usize), "a-folder");
+        assert_eq!(all.total, count + 1);
+        assert!(!index.has_name_order());
+        assert!(index.name_order_stats().typed_prefix_capacity_bytes <= MAX_TYPED_PREFIX * 12);
+
+        std::fs::write(&ordinary_file, b"metadata changes only").unwrap();
+        index.refresh_paths(&[ordinary_file], &options).unwrap();
+        let metadata_only = search(&index, "", &options_search, 3).unwrap();
+        assert!(!Arc::ptr_eq(&all.ids, &metadata_only.ids));
+        assert_matches_reference(&index, "", &options_search, 3);
+        assert!(index.entries().iter().any(|entry| entry.size == 21));
+
+        std::fs::rename(&old, &new).unwrap();
+        std::fs::write(&old, b"now a file").unwrap();
+        index.refresh_paths(&[old, new], &options).unwrap();
+        assert_eq!(index.name_order_stats().typed_prefix_capacity_bytes, 0);
+        let changed = assert_matches_reference(&index, "folder:", &options_search, 3);
+        assert_eq!(changed.total, 1);
+        assert_eq!(index.name(changed.ids[0] as usize), "b-folder");
+        let files = assert_matches_reference(&index, "file:", &options_search, 3);
+        assert_eq!(files.total, count + 1);
+        assert_eq!(index.name(files.ids[0] as usize), "a-folder");
+    }
+
+    #[test]
+    fn ascii_extension_matches_only_the_final_dotted_suffix() {
+        use crate::engine::{Entry, IndexStats};
+        let names = [
+            "陈.TxT",
+            ".txt",
+            "doc.txt.bak",
+            "xtxt",
+            "目录.txt",
+            "old.K",
+            "old.K",
+        ];
+        let mut arena = String::new();
+        let mut entries = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            entries.push(Entry {
+                name_start: arena.len() as u32,
+                name_len: name.len() as u32,
+                parent: 0,
+                attributes: if i == 4 { DIRECTORY } else { 0 },
+                size: 0,
+                modified: 0,
+            });
+            arena.push_str(name);
+        }
+        let index = Index::from_parts(
+            entries,
+            arena,
+            vec![r"C:\fixture".to_owned()],
+            IndexStats {
+                files: 6,
+                folders: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (text, case_sensitive, expected) in [
+            ("ext:.TXT", false, vec![".txt", "目录.txt", "陈.TxT"]),
+            ("ext:txt", true, vec![".txt", "目录.txt"]),
+            ("ext:txt.bak", false, vec![]),
+            ("ext:k", false, vec!["old.K", "old.K"]),
+        ] {
+            let result = search(
+                &index,
+                text,
+                &SearchOptions {
+                    case_sensitive,
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+            let actual: Vec<_> = result
+                .ids
+                .iter()
+                .map(|id| index.name(*id as usize))
+                .collect();
+            assert_eq!(actual, expected, "{text}");
+        }
+    }
+
+    #[test]
     fn shared_results_still_validate_the_whole_index_before_reusing_ids() {
         for invalid_parent in [false, true] {
             let mut index = gram_fixture();
@@ -2268,6 +2857,14 @@ mod tests {
             std::fs::write(old_dir.join("child.txt"), b"child").unwrap();
             let original_file = root.join("original.txt");
             std::fs::write(&original_file, b"old").unwrap();
+            let original_time = std::fs::metadata(&original_file)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let original_seconds = original_time
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
             let mut names = String::new();
             let mut entries = Vec::new();
             let mut push = |name: &str, parent, attributes, size| {
@@ -2279,7 +2876,11 @@ mod tests {
                     parent,
                     attributes,
                     size,
-                    modified: 1,
+                    modified: if name == "original.txt" {
+                        original_seconds
+                    } else {
+                        1
+                    },
                 });
             };
             for id in 0..filler_count {
@@ -2323,6 +2924,12 @@ mod tests {
                 .unwrap() as usize;
 
             std::fs::write(&original_file, b"changed metadata").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&original_file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(original_time))
+                .unwrap();
             index
                 .refresh_changes(
                     &[Change {
@@ -2709,7 +3316,11 @@ mod tests {
             for a in 0..count {
                 for b in 0..count {
                     let primary = match sort {
-                        SortOrder::Name => name_keys[a].cmp(&name_keys[b]),
+                        SortOrder::Name | SortOrder::Preferred => {
+                            name_keys[a].cmp(&name_keys[b]).then_with(|| {
+                                index.entries[b].modified.cmp(&index.entries[a].modified)
+                            })
+                        }
                         SortOrder::Path => path_keys[a].cmp(&path_keys[b]),
                         SortOrder::Size => index.entries[a].size.cmp(&index.entries[b].size),
                         SortOrder::Modified => {
@@ -2834,13 +3445,14 @@ mod tests {
             })
             .collect();
         let keys: Vec<_> = (0..index.entries.len())
-            .map(|id| name_prefix_key(index.name(id)))
+            .map(|id| name_prefix_key(index.name(id), index.entries[id].attributes))
             .collect();
         for a in 0..index.entries.len() {
             for b in 0..index.entries.len() {
                 // Independent canonical keys, without either optimized helper.
                 let canonical = folded_names[a]
                     .cmp(&folded_names[b])
+                    .then_with(|| index.entries[b].modified.cmp(&index.entries[a].modified))
                     .then_with(|| folded_parents[a].cmp(&folded_parents[b]))
                     .then_with(|| index.name(a).cmp(index.name(b)))
                     .then_with(|| a.cmp(&b));
@@ -2886,7 +3498,9 @@ mod tests {
         assert_eq!(folded_parents[ordinary_i], folded_parents[dotted_i]);
         assert_eq!(
             compare_name_ids_keyed(&index, Some(&keys), ordinary_i as u32, dotted_i as u32),
-            ordinary_i.cmp(&dotted_i)
+            index.entries[dotted_i]
+                .modified
+                .cmp(&index.entries[ordinary_i].modified)
         );
         let equal_names: Vec<_> = (0..index.entries.len())
             .filter(|&id| index.name(id) == "shared.txt" && index.entries[id].parent == 0)
@@ -2896,12 +3510,12 @@ mod tests {
                 .iter()
                 .any(|&b| index.entries[a].name_start != index.entries[b].name_start)
         }));
-        assert_eq!(name_prefix_key("abcdefghZ"), name_prefix_key("abcdefghy"));
+        assert_eq!(stem_prefix_key("abcdefghZ"), stem_prefix_key("abcdefghy"));
         assert_eq!(
-            name_prefix_key("ABCDEFGHz"),
+            stem_prefix_key("ABCDEFGHz"),
             u64::from_be_bytes(*b"abcdefgh")
         );
-        assert_ne!(name_prefix_key("abcdefgZ"), name_prefix_key("abcdefgy"));
+        assert_ne!(stem_prefix_key("abcdefgZ"), stem_prefix_key("abcdefgy"));
     }
 
     #[test]
@@ -3020,15 +3634,22 @@ mod tests {
         )
         .unwrap();
         let keys: Vec<_> = (0..index.entries.len())
-            .map(|id| name_prefix_key(index.name(id)))
+            .map(|id| name_prefix_key(index.name(id), index.entries[id].attributes))
             .collect();
         for left in 0..index.entries.len() {
             for right in 0..index.entries.len() {
-                let expected_primary = index
+                let left_stem = index
                     .name(left)
+                    .strip_suffix(".txt")
+                    .unwrap_or(index.name(left));
+                let right_stem = index
+                    .name(right)
+                    .strip_suffix(".txt")
+                    .unwrap_or(index.name(right));
+                let expected_primary = left_stem
                     .chars()
                     .flat_map(char::to_lowercase)
-                    .cmp(index.name(right).chars().flat_map(char::to_lowercase));
+                    .cmp(right_stem.chars().flat_map(char::to_lowercase));
                 let prefix_order = keys[left].cmp(&keys[right]);
                 if prefix_order.is_ne() {
                     assert_eq!(
@@ -3045,11 +3666,70 @@ mod tests {
                 );
             }
         }
-        assert_eq!(name_prefix_key("abcdefgh0"), name_prefix_key("abcdefgh1"));
-        assert_eq!(name_prefix_key("aaaaaaaé"), name_prefix_key("aaaaaaaê"));
-        assert_eq!(name_prefix_key("aaaaaa文"), name_prefix_key("aaaaaa斌"));
-        assert_eq!(name_prefix_key("İ"), name_prefix_key("i\u{307}"));
-        assert_ne!(name_prefix_key("ΟΣ"), name_prefix_key("Ος"));
+        assert_eq!(stem_prefix_key("abcdefgh0"), stem_prefix_key("abcdefgh1"));
+        assert_eq!(stem_prefix_key("aaaaaaaé"), stem_prefix_key("aaaaaaaê"));
+        assert_eq!(stem_prefix_key("aaaaaa文"), stem_prefix_key("aaaaaa斌"));
+        assert_eq!(stem_prefix_key("İ"), stem_prefix_key("i\u{307}"));
+        assert_ne!(stem_prefix_key("ΟΣ"), stem_prefix_key("Ος"));
+    }
+
+    #[test]
+    fn natural_numeric_runs_and_preferred_types_have_a_total_order() {
+        let cases = [
+            ("项目10.exe", 0, 100),
+            ("项目2.exe", 0, 10),
+            ("项目2.EXE", 0, 20),
+            ("项目2.txt", 0, 99),
+            ("项目1.url", 0, 100),
+            ("项目10", DIRECTORY, 100),
+            ("项目2", DIRECTORY, 99),
+        ];
+        let mut index = Index::empty();
+        index.directories =
+            crate::directory_pool::DirectoryPool::from_strings(vec!["root".into()]).unwrap();
+        for (name, attributes, modified) in cases {
+            let name_start = index.names.len() as u32;
+            index.names.push_str(name);
+            index.entries.push(crate::engine::Entry {
+                name_start,
+                name_len: name.len() as u32,
+                parent: 0,
+                attributes,
+                size: 0,
+                modified,
+            });
+        }
+        let options = SearchOptions {
+            sort: SortOrder::Preferred,
+            ..Default::default()
+        };
+        assert_eq!(
+            search(&index, "项目", &options, usize::MAX)
+                .unwrap()
+                .ids
+                .as_slice(),
+            &[2, 1, 0, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            search(&index, "", &options, usize::MAX)
+                .unwrap()
+                .ids
+                .as_slice(),
+            &[4, 2, 1, 3, 6, 0, 5]
+        );
+        assert_eq!(
+            search(&index, "folder:", &options, usize::MAX)
+                .unwrap()
+                .ids
+                .as_slice(),
+            &[6, 5]
+        );
+        assert_eq!(natural_cmp("项目02", "项目2"), Ordering::Equal);
+        assert!(natural_cmp("x1234567890123456789012345", "x999999999999999999999999").is_gt());
+        assert!(natural_cmp("x11a", "x112").is_lt());
+        assert_eq!(stem_prefix_key("x11a"), stem_prefix_key("x112"));
+        assert_eq!(name_parts(".gitignore", 0).0, ".gitignore");
+        assert_eq!(name_parts("项目2.副本", DIRECTORY).0, "项目2.副本");
     }
 
     fn expression(text: &str) -> Result<Expr> {

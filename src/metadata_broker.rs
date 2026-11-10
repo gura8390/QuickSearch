@@ -1,5 +1,6 @@
 //! GUI 生命周期内的只读元数据辅助进程；不安装服务，只返回元数据，不请求/返回文件正文。
 use crate::engine::ScanOptions;
+use crate::ntfs::{JournalCursor, JournalReplay};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +23,7 @@ enum Request {
     DirectoryBegin(PathBuf),
     DirectoryNext,
     HardLinks(PathBuf),
+    ReplayOffline(Vec<JournalCursor>),
     Quit,
 }
 
@@ -30,6 +32,7 @@ enum Reply {
     Metadata(Metadata),
     DirectoryPage { entries: Vec<Metadata>, done: bool },
     HardLinks(Vec<PathBuf>),
+    ReplayOffline(JournalReplay),
     Error { code: Option<i32>, message: String },
     ReservedNamespace { file_reference: u64 },
     Ack,
@@ -76,7 +79,7 @@ impl Reply {
 }
 
 #[cfg(windows)]
-pub use platform::{Session, run_worker};
+pub use platform::{Session, replay_offline, run_worker};
 
 #[cfg(windows)]
 pub(crate) use platform::{enumerate, hard_links, metadata};
@@ -92,6 +95,14 @@ impl Session {
 #[cfg(not(windows))]
 pub fn run_worker(_: &str, _: u32, _: u64, _: &ScanOptions, _: &Path) -> Result<()> {
     anyhow::bail!("当前系统不支持管理员元数据辅助进程")
+}
+
+#[cfg(not(windows))]
+pub fn replay_offline(_: &[JournalCursor]) -> io::Result<JournalReplay> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "当前系统不支持 NTFS 变更日志回放",
+    ))
 }
 
 #[cfg(windows)]
@@ -113,6 +124,7 @@ mod platform {
 
     const FRAME_LIMIT: usize = 1024 * 1024;
     const REQUEST_TIMEOUT: u32 = 5000;
+    const JOURNAL_CURSOR_LIMIT: usize = 26;
     static CLIENT: Mutex<Weak<Mutex<Client>>> = Mutex::new(Weak::new());
 
     struct Handle(HANDLE);
@@ -471,6 +483,28 @@ mod platform {
     }
     fn connection() -> Option<Arc<Mutex<Client>>> {
         CLIENT.lock().ok()?.upgrade()
+    }
+    pub fn replay_offline(cursors: &[JournalCursor]) -> io::Result<JournalReplay> {
+        check_journal_cursors(cursors)?;
+        let connection = connection()
+            .ok_or_else(|| io::Error::other("元数据辅助进程尚未连接，无法回放 NTFS 变更日志"))?;
+        match connection
+            .lock()
+            .map_err(|_| io::Error::other("元数据会话锁不可用"))?
+            .request(&Request::ReplayOffline(cursors.to_vec()))?
+        {
+            Reply::ReplayOffline(value) => Ok(value),
+            _ => Err(io::Error::other("NTFS 变更日志回放响应类型无效")),
+        }
+    }
+    fn check_journal_cursors(cursors: &[JournalCursor]) -> io::Result<()> {
+        if cursors.is_empty() || cursors.len() > JOURNAL_CURSOR_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NTFS 变更日志回放卷数无效",
+            ));
+        }
+        Ok(())
     }
     pub(crate) fn metadata(path: &Path) -> Option<io::Result<Metadata>> {
         let connection = connection()?;
@@ -975,6 +1009,24 @@ mod platform {
                         .as_mut()
                         .ok_or_else(|| io::Error::other("没有正在进行的目录枚举"))
                         .and_then(Directory::page),
+                    Request::ReplayOffline(cursors) => {
+                        report["offline_replay_requests"] = serde_json::json!(
+                            report["offline_replay_requests"].as_u64().unwrap_or(0) + 1
+                        );
+                        check_journal_cursors(&cursors)
+                            .and_then(|()| {
+                                crate::ntfs::replay_paths(options, &cursors)
+                                    .map_err(|error| io::Error::other(format!("{error:#}")))
+                            })
+                            .and_then(|replay| {
+                                if replay.changes.iter().any(|change| {
+                                    !allowed(Path::new(&change.path), &roots, &excluded)
+                                }) {
+                                    return Err(io::Error::other("NTFS 变更日志回放超出索引范围"));
+                                }
+                                Ok(Reply::ReplayOffline(replay))
+                            })
+                    }
                     Request::Quit => unreachable!(),
                 }
             };

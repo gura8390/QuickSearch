@@ -69,7 +69,7 @@ fn real_and_or_not_groups_quotes_and_everything_precedence() {
     // Everything's default precedence is OR before AND.
     assert_eq!(
         names("report draft|final"),
-        ["report draft.txt", "report final.pdf", "report final.txt"]
+        ["report draft.txt", "report final.txt", "report final.pdf"]
     );
     assert_eq!(
         names("<report draft>|Readme"),
@@ -77,7 +77,7 @@ fn real_and_or_not_groups_quotes_and_everything_precedence() {
     );
     assert_eq!(
         names("\"report final\""),
-        ["report final.pdf", "report final.txt"]
+        ["report final.txt", "report final.pdf"]
     );
     assert_eq!(names("!<report|readme> file:"), ["Ärger.RS", "文档甲.txt"]);
 }

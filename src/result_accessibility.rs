@@ -45,6 +45,7 @@ struct View {
     ids: Arc<Vec<u32>>,
     revision: u64,
     serial: u64,
+    applications: Option<Arc<crate::search_category::ApplicationIndex>>,
 }
 
 struct State {
@@ -77,10 +78,16 @@ impl State {
 pub struct ResultAccessibility(Arc<State>);
 
 impl ResultAccessibility {
-    pub fn publish(&self, ids: Arc<Vec<u32>>, revision: u64) {
+    pub fn publish(
+        &self,
+        ids: Arc<Vec<u32>>,
+        revision: u64,
+        applications: Option<Arc<crate::search_category::ApplicationIndex>>,
+    ) {
         if let Ok(mut view) = self.0.view() {
             view.ids = ids;
             view.revision = revision;
+            view.applications = applications;
             view.serial = view.serial.wrapping_add(1);
         }
     }
@@ -238,12 +245,22 @@ impl Cell {
     fn text(&self) -> windows::core::Result<String> {
         let _operation =
             crate::supervisor::track_operation(crate::supervisor::WorkerOperation::GridCellRead);
-        let (id, revision) = self.entry()?;
+        let view = self.state.view()?;
+        if view.serial != self.serial {
+            return Err(unavailable());
+        }
+        let id = view.ids[self.row as usize] as usize;
+        if let Some(index) = &view.applications {
+            return crate::ui::result_cell_text(index, id, self.column, true)
+                .ok_or_else(unavailable);
+        }
+        let revision = view.revision;
+        drop(view);
         let index = self.state.index.try_read().map_err(|_| unavailable())?;
         if self.state.index_revision.load(Ordering::Acquire) != revision {
             return Err(unavailable());
         }
-        crate::ui::result_cell_text(&index, id, self.column).ok_or_else(unavailable)
+        crate::ui::result_cell_text(&index, id, self.column, false).ok_or_else(unavailable)
     }
 
     fn bounds(&self) -> windows::core::Result<UiaRect> {

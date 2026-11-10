@@ -1,5 +1,6 @@
 //! 管理员辅助进程只建立索引，完成后退出；桌面窗口和文件操作不提权。
 use crate::engine::{Index, ScanOptions, ScanProgress};
+use crate::ntfs::JournalCursor;
 use anyhow::{Context, Result, bail};
 use std::{
     path::Path,
@@ -39,7 +40,7 @@ pub fn build_for_gui(
     data_dir: &Path,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
-) -> Result<Index> {
+) -> Result<(Index, Vec<JournalCursor>)> {
     use windows_sys::Win32::{
         Foundation::*,
         System::Threading::*,
@@ -52,7 +53,7 @@ pub fn build_for_gui(
             serde_json::to_vec_pretty(&report)?,
         )
         .context("无法保存索引方式记录")?;
-        return Ok(index);
+        return Ok((index, report.journal_cursors));
     }
     if cancel.load(Ordering::Relaxed) {
         bail!("索引已取消");
@@ -70,7 +71,7 @@ pub fn build_for_gui(
     let errors = data_dir.join(format!("build-{token}-error.txt"));
     let cancelled = data_dir.join(format!("build-{token}-cancel"));
     let progress_file = data_dir.join(format!("build-{token}-progress.json"));
-    let result = (|| -> Result<Index> {
+    let result = (|| -> Result<(Index, Vec<JournalCursor>)> {
         let executable = std::env::current_exe().context("无法取得索引辅助程序路径")?;
         let parameters = [
             "--index-ntfs".to_owned(),
@@ -177,7 +178,8 @@ pub fn build_for_gui(
             serde_json::to_vec_pretty(&summary["ntfs"])?,
         )
         .context("无法保存索引方式记录")?;
-        Index::load(&db)
+        let cursors = serde_json::from_value(summary["ntfs"]["journal_cursors"].clone())?;
+        Ok((Index::load(&db)?, cursors))
     })();
     for path in [&db, &output, &errors, &cancelled, &progress_file] {
         let _ = std::fs::remove_file(path);
@@ -191,8 +193,8 @@ pub fn build_for_gui(
     _data_dir: &Path,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
-) -> Result<Index> {
-    crate::engine::build(options, cancel, progress)
+) -> Result<(Index, Vec<JournalCursor>)> {
+    crate::engine::build(options, cancel, progress).map(|index| (index, Vec::new()))
 }
 
 #[cfg(test)]

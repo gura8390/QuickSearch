@@ -2,8 +2,8 @@
 101 ICON "app.ico"
 1 RT_MANIFEST "app.manifest"
 1 VERSIONINFO
- FILEVERSION 1,1,1,0
- PRODUCTVERSION 1,1,1,0
+ FILEVERSION 1,1,2,0
+ PRODUCTVERSION 1,1,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -15,8 +15,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "极搜\0"
    VALUE "ProductName", "极搜\0"
-   VALUE "FileVersion", "1.1.1\0"
-   VALUE "ProductVersion", "1.1.1\0"
+   VALUE "FileVersion", "1.1.2\0"
+   VALUE "ProductVersion", "1.1.2\0"
    VALUE "InternalName", "WanWuSearch\0"
    VALUE "OriginalFilename", "极搜.exe\0"
   END

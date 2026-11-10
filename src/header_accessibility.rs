@@ -60,6 +60,30 @@ const CREATOR_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CreatorThread
 const CALLBACK_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CallbackThread");
 const SORT_COLUMN: PCWSTR = w!("WanWuSearch.HeaderAccessibility.SortColumn");
 const COLUMN_NAMES: [&str; 4] = ["名称", "所在目录", "大小", "修改时间"];
+const APPLICATION_COLUMN_NAMES: [&str; 2] = ["启动入口", "类型"];
+
+pub(crate) fn column_labels(applications: bool) -> [&'static str; 2] {
+    if applications {
+        APPLICATION_COLUMN_NAMES
+    } else {
+        [COLUMN_NAMES[1], COLUMN_NAMES[2]]
+    }
+}
+
+fn known_column(name: &str) -> Option<(usize, &'static str)> {
+    COLUMN_NAMES
+        .into_iter()
+        .enumerate()
+        .find(|&(_, label)| name.starts_with(label))
+        .or_else(|| {
+            APPLICATION_COLUMN_NAMES
+                .into_iter()
+                .enumerate()
+                .find(|&(_, label)| name.starts_with(label))
+                .map(|(column, label)| (column + 1, label))
+        })
+        .or_else(|| name.starts_with("路径").then_some((1, COLUMN_NAMES[1])))
+}
 
 /// Keep on the UI thread until all windows and their subclasses are destroyed.
 pub struct AccessibilityApartment {
@@ -164,7 +188,7 @@ impl HeaderAccessible {
         }
     }
 
-    fn logical(&self, child: &VARIANT) -> windows::core::Result<usize> {
+    fn column(&self, child: &VARIANT) -> windows::core::Result<(usize, &'static str)> {
         let effective = self.effective_child(child)?;
         let id = i32::try_from(&effective)?;
         if !(1..=4).contains(&id) {
@@ -173,11 +197,25 @@ impl HeaderAccessible {
         let name = unsafe { self.base()?.get_accName(&effective)? }.to_string();
         // Names come from the actual header, so visual column reordering does
         // not accidentally change the logical sort command.
-        COLUMN_NAMES
-            .iter()
-            .position(|label| name.starts_with(label))
-            .or_else(|| name.starts_with("路径").then_some(1))
-            .ok_or_else(|| Error::new(E_INVALIDARG, "无法识别实际列标题名称"))
+        known_column(&name).ok_or_else(|| Error::new(E_INVALIDARG, "无法识别实际列标题名称"))
+    }
+
+    fn logical(&self, child: &VARIANT) -> windows::core::Result<usize> {
+        self.column(child).map(|(logical, _)| logical)
+    }
+
+    fn selected_name(&self, base: &IAccessible) -> &'static str {
+        let logical = self.selected_column().unwrap_or(0);
+        if matches!(logical, 1 | 2) {
+            return (1..=4)
+                .find_map(|child| {
+                    let name = unsafe { base.get_accName(&VARIANT::from(child)) }.ok()?;
+                    let (column, label) = known_column(&name.to_string())?;
+                    (column == logical).then_some(label)
+                })
+                .unwrap_or(COLUMN_NAMES[logical]);
+        }
+        COLUMN_NAMES[logical]
     }
 
     fn selected_column(&self) -> Option<usize> {
@@ -543,19 +581,17 @@ impl IAccessible_Impl for HeaderAccessible_Impl {
     }
     fn get_accDescription(&self, child: &VARIANT) -> windows::core::Result<BSTR> {
         let effective = self.effective_child(child)?;
-        let mut text = unsafe { self.base()?.get_accDescription(&effective) }
+        let base = self.base()?;
+        let mut text = unsafe { base.get_accDescription(&effective) }
             .unwrap_or_default()
             .to_string();
-        let selected = self
-            .selected_column()
-            .map(|column| COLUMN_NAMES[column])
-            .unwrap_or("名称");
+        let selected = self.selected_name(&base);
         if !text.is_empty() {
-            text.push('；');
+            text.push('。');
         }
         text.push_str(&format!("当前按{selected}升序排序"));
-        if let Ok(column) = self.logical(child) {
-            text.push_str(&format!("；默认动作：按{}升序排序", COLUMN_NAMES[column]));
+        if let Ok((_, name)) = self.column(child) {
+            text.push_str(&format!("。默认动作是按{name}升序排序"));
         }
         Ok(BSTR::from(text))
     }
@@ -626,8 +662,8 @@ impl IAccessible_Impl for HeaderAccessible_Impl {
         }
     }
     fn get_accDefaultAction(&self, child: &VARIANT) -> windows::core::Result<BSTR> {
-        let column = self.logical(child)?;
-        Ok(BSTR::from(format!("按{}升序排序", COLUMN_NAMES[column])))
+        let (_, name) = self.column(child)?;
+        Ok(BSTR::from(format!("按{name}升序排序")))
     }
     fn accSelect(&self, flags: i32, child: &VARIANT) -> windows::core::Result<()> {
         if flags == 1 {
@@ -888,4 +924,23 @@ pub unsafe fn set_sort_column(
         };
     }
     Ok(())
+}
+
+/// # Safety
+/// Call on the header's owning UI thread after changing both column captions.
+pub(crate) unsafe fn notify_column_labels_changed(header: windows_sys::Win32::Foundation::HWND) {
+    let header = HWND(header);
+    for child in [2, 3] {
+        unsafe { NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, header, OBJID_CLIENT.0, child) };
+    }
+    for child in 0..=4 {
+        unsafe {
+            NotifyWinEvent(
+                EVENT_OBJECT_DESCRIPTIONCHANGE,
+                header,
+                OBJID_CLIENT.0,
+                child,
+            )
+        };
+    }
 }

@@ -7,7 +7,7 @@ use crate::engine::{
     IndexStats, ScanOptions, ScanProgress,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,64 @@ pub struct NtfsReport {
     pub records_scanned: u64,
     pub journal_records_replayed: u64,
     pub backup_privilege: BackupPrivilegeReport,
+    pub journal_cursors: Vec<JournalCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalCursor {
+    pub drive: char,
+    pub volume_serial: u64,
+    pub journal_id: u64,
+    pub next_usn: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalChange {
+    pub path: String,
+    pub namespace: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalReplay {
+    pub cursors: Vec<JournalCursor>,
+    pub changes: Vec<JournalChange>,
+}
+
+/// The receipt's scope binds every root. A root without a USN cursor must be
+/// independently enumerated before the loaded index is made visible.
+pub fn offline_rescan_roots(
+    options: &ScanOptions,
+    cursors: &[JournalCursor],
+) -> Result<Vec<PathBuf>> {
+    ensure!(
+        options.include_hidden && !cursors.is_empty() && cursors.len() <= 26,
+        "脱机回放需要完整卷范围和有效的 NTFS 游标"
+    );
+    let mut covered: HashSet<_> = cursors.iter().map(|cursor| cursor.drive).collect();
+    ensure!(covered.len() == cursors.len(), "脱机回放卷游标重复");
+    let mut roots = HashSet::new();
+    let mut rescan = Vec::new();
+    for path in &options.roots {
+        let root = std::path::absolute(path)?;
+        ensure!(is_drive_root(&root), "脱机回放只支持完整卷");
+        let drive = drive_letter(&root).context("脱机卷盘符无效")?;
+        ensure!(roots.insert(drive), "脱机回放索引卷重复");
+        if !covered.remove(&drive) {
+            rescan.push(root);
+        }
+    }
+    ensure!(covered.is_empty(), "脱机回放卷不在索引范围内");
+    Ok(rescan)
+}
+
+pub fn replay_paths(options: &ScanOptions, cursors: &[JournalCursor]) -> Result<JournalReplay> {
+    #[cfg(windows)]
+    return windows::replay_paths(options, cursors);
+    #[cfg(not(windows))]
+    {
+        let _ = (options, cursors);
+        bail!("当前系统不支持 NTFS 脱机日志回放")
+    }
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -158,14 +216,15 @@ pub fn build_with_report(
             ))
         };
         #[cfg(not(windows))]
-        let fast: Result<(Index, u64, u64, Vec<StageMarker>)> = {
+        let fast: Result<(Index, u64, u64, Vec<StageMarker>, JournalCursor)> = {
             let _ = full_volume;
             Err(anyhow::anyhow!("当前系统不支持 Windows 原始 NTFS 卷读取"))
         };
         let (index, mode, fallback_reason, mut stages) = match fast {
-            Ok((index, records, journal_records, stages)) => {
+            Ok((index, records, journal_records, stages, cursor)) => {
                 report.records_scanned += records;
                 report.journal_records_replayed += journal_records;
+                report.journal_cursors.push(cursor);
                 (index, "NTFS MFT + USN 回放".to_owned(), None, stages)
             }
             Err(error) => {
@@ -206,6 +265,9 @@ pub fn build_with_report(
     }
     let mut index = result.context("没有可建立索引的目录")?;
     index.stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if index.stats.errors != 0 || offline_rescan_roots(options, &report.journal_cursors).is_err() {
+        report.journal_cursors.clear();
+    }
     #[cfg(windows)]
     {
         report.backup_privilege = backup_scope.finish()?;
@@ -597,7 +659,7 @@ mod windows {
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     mod exact_metadata {
@@ -609,9 +671,24 @@ mod windows {
     }
 
     const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+    const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x0009_0068;
     const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00f4;
     const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00bb;
     const CHUNK: usize = 4 * 1024 * 1024;
+    const REASON_CREATE: u32 = 0x0000_0100;
+    const REASON_DELETE: u32 = 0x0000_0200;
+    const REASON_OLD_NAME: u32 = 0x0000_1000;
+    const REASON_NEW_NAME: u32 = 0x0000_2000;
+    const REASON_HARD_LINK: u32 = 0x0001_0000;
+    const REASON_REPARSE: u32 = 0x0010_0000;
+    const REASON_CLOSE: u32 = 0x8000_0000;
+    const NAMESPACE_REASONS: u32 =
+        REASON_CREATE | REASON_DELETE | REASON_OLD_NAME | REASON_NEW_NAME | REASON_REPARSE;
+    const OFFLINE_RECORD_LIMIT: usize = 32_768;
+    const OFFLINE_PATH_LIMIT: usize = 4_096;
+    const OFFLINE_PATH_BYTES: usize = 128 * 1024;
+    const OFFLINE_USN_BYTES: u64 = 16 * 1024 * 1024;
+    const OFFLINE_MILLIS: u128 = 3_500;
 
     struct AlignedBuffer {
         pointer: *mut u8,
@@ -638,6 +715,8 @@ mod windows {
 
     struct Volume {
         file: File,
+        drive: char,
+        serial: u64,
         sector: usize,
         cluster: u64,
         record: usize,
@@ -655,6 +734,8 @@ mod windows {
                 .with_context(|| format!("无法只读打开 {letter}: 原始卷（需要管理员权限）"))?;
             let mut volume = Self {
                 file,
+                drive: letter,
+                serial: 0,
                 sector: 512,
                 cluster: 0,
                 record: 0,
@@ -669,6 +750,7 @@ mod windows {
                 info.len() >= 104 && read_u16(&info, 100)? == 3 && read_u16(&info, 102)? <= 1,
                 "NTFS 版本不是受支持的 3.0/3.1"
             );
+            volume.serial = read_u64(&info, 0)?;
             volume.sector = read_u32(&info, 40)? as usize;
             volume.cluster = read_u32(&info, 44)? as u64;
             volume.record = read_u32(&info, 48)? as usize;
@@ -840,7 +922,7 @@ mod windows {
             ensure!(info.len() >= 32, "USN 检查点长度无效");
             Ok(JournalCheckpoint {
                 id: read_u64(&info, 0)?,
-                first: read_u64(&info, 8)?,
+                first: read_u64(&info, 8)?.max(read_u64(&info, 24)?),
                 next: read_u64(&info, 16)?,
             })
         }
@@ -851,6 +933,170 @@ mod windows {
         id: u64,
         first: u64,
         next: u64,
+    }
+
+    struct JournalRecord {
+        reference: u64,
+        parent: u64,
+        reason: u32,
+        directory: bool,
+        name: String,
+    }
+
+    fn offline_deadline(started: Instant) -> Result<()> {
+        ensure!(
+            started.elapsed().as_millis() < OFFLINE_MILLIS,
+            "脱机日志回放超时"
+        );
+        Ok(())
+    }
+
+    fn read_offline_records(
+        volume: &mut Volume,
+        start: &JournalCursor,
+        end: JournalCheckpoint,
+        remaining_records: &mut usize,
+        started: Instant,
+    ) -> Result<Vec<JournalRecord>> {
+        let mut position = start.next_usn;
+        let mut records = Vec::new();
+        while position < end.next {
+            offline_deadline(started)?;
+            let mut request = [0u8; 40];
+            request[..8].copy_from_slice(&position.to_le_bytes());
+            request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+            request[32..40].copy_from_slice(&start.journal_id.to_le_bytes());
+            let bytes = volume
+                .control(FSCTL_READ_USN_JOURNAL, &request, 1024 * 1024)
+                .context("无法读取脱机 USN 变更")?;
+            let next = read_u64(&bytes, 0)?;
+            ensure!(next > position, "脱机 USN 回放未前进");
+            let mut offset = 8;
+            let mut previous_usn = None;
+            while offset < bytes.len() {
+                let length = read_u32(&bytes, offset)? as usize;
+                ensure!(
+                    length >= 60 && length.is_multiple_of(8) && length <= bytes.len() - offset,
+                    "脱机 USN 记录长度无效"
+                );
+                let record = &bytes[offset..offset + length];
+                offset += length;
+                ensure!(read_u16(record, 4)? == 2, "脱机 USN 记录不是 V2");
+                let usn = read_u64(record, 24)?;
+                ensure!(
+                    position <= usn && usn < next && previous_usn.is_none_or(|last| usn > last),
+                    "脱机 USN 记录序号无效"
+                );
+                previous_usn = Some(usn);
+                if usn >= end.next {
+                    break;
+                }
+                *remaining_records = remaining_records
+                    .checked_sub(1)
+                    .context("脱机 USN 记录过多")?;
+                let reference = read_u64(record, 8)?;
+                let parent = read_u64(record, 16)?;
+                let reason = read_u32(record, 40)?;
+                // Changes to the volume's internal file records are outside
+                // the same public namespace used by the full MFT scanner.
+                if reference & RECORD_MASK < 16 || reason & !REASON_CLOSE == 0 {
+                    continue;
+                }
+                ensure!(
+                    reference >> 48 != 0 && parent >> 48 != 0,
+                    "脱机 USN 文件引用无效"
+                );
+                let name_len = read_u16(record, 56)? as usize;
+                let name_offset = read_u16(record, 58)? as usize;
+                ensure!(
+                    (2..=510).contains(&name_len)
+                        && name_len.is_multiple_of(2)
+                        && name_offset >= 60,
+                    "脱机 USN 文件名字段无效"
+                );
+                let raw = record
+                    .get(name_offset..name_offset + name_len)
+                    .context("脱机 USN 文件名越界")?;
+                let name = String::from_utf16(
+                    &raw.chunks_exact(2)
+                        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                        .collect::<Vec<_>>(),
+                )?;
+                ensure!(
+                    !matches!(name.as_str(), "." | "..") && !name.contains(['\0', '/', '\\', ':']),
+                    "脱机 USN 文件名无效"
+                );
+                records.push(JournalRecord {
+                    reference,
+                    parent,
+                    reason,
+                    directory: read_u32(record, 52)? & ATTR_DIRECTORY != 0,
+                    name,
+                });
+            }
+            position = next;
+        }
+        Ok(records)
+    }
+
+    fn offline_namespace(records: &[JournalRecord]) -> Result<HashSet<u64>> {
+        let mut rename_open = HashMap::new();
+        let mut changed = HashSet::new();
+        for record in records {
+            let rename = record.reason & (REASON_OLD_NAME | REASON_NEW_NAME);
+            if rename == REASON_OLD_NAME {
+                rename_open.insert(record.reference, true);
+            } else if rename & REASON_NEW_NAME != 0 {
+                // Reason bits accumulate until close. A combined old/new
+                // summary does not itself supply a path to the old name.
+                let saw_old = rename_open
+                    .get_mut(&record.reference)
+                    .context("脱机重命名缺少旧路径记录")?;
+                *saw_old = false;
+            }
+            if record.reason & REASON_CLOSE != 0
+                && let Some(pending) = rename_open.remove(&record.reference)
+            {
+                ensure!(!pending, "脱机重命名缺少新路径记录");
+            }
+            if record.directory && record.reason & NAMESPACE_REASONS != 0 {
+                changed.insert(record.reference);
+            }
+        }
+        ensure!(
+            !rename_open.values().any(|pending| *pending),
+            "脱机重命名缺少新路径记录"
+        );
+
+        // A changed directory's own old/new paths refresh complete subtrees.
+        // Collapsing a child's notification into those paths is only safe
+        // when the historical parent graph has a path to a stable ancestor.
+        let mut anchors = Vec::new();
+        let mut children = HashMap::<u64, Vec<u64>>::new();
+        for record in records
+            .iter()
+            .filter(|r| r.directory && r.reason & NAMESPACE_REASONS != 0)
+        {
+            ensure!(record.reference != record.parent, "脱机目录父项引用自身");
+            if changed.contains(&record.parent) {
+                children
+                    .entry(record.parent)
+                    .or_default()
+                    .push(record.reference);
+            } else {
+                anchors.push(record.reference);
+            }
+        }
+        let mut covered = HashSet::new();
+        while let Some(reference) = anchors.pop() {
+            if covered.insert(reference)
+                && let Some(children) = children.remove(&reference)
+            {
+                anchors.extend(children);
+            }
+        }
+        ensure!(covered == changed, "脱机目录变动缺少可验证的祖先边界");
+        Ok(changed)
     }
     struct Record {
         reference: u64,
@@ -1347,12 +1593,676 @@ mod windows {
         engine::path_key(value.trim_start_matches("\\\\?\\"))
     }
 
+    fn read_current_record(volume: &mut Volume, reference: u64) -> Result<Vec<u8>> {
+        volume.control(
+            FSCTL_GET_NTFS_FILE_RECORD,
+            &reference.to_le_bytes(),
+            volume.record + 16,
+        )
+    }
+
+    fn read_current_directory(
+        volume: &mut Volume,
+        reference: u64,
+    ) -> Result<Option<(u64, String)>> {
+        let mut response = read_current_record(volume, reference)?;
+        let bytes = decode_current_record_header(volume, &mut response, reference)?
+            .context("脱机目录已不存在或引用已变化")?;
+        if let Err(error) = validate_current_record_usa(volume, bytes) {
+            return directory_parent_by_handle(volume, reference)
+                .with_context(|| format!("脱机目录原始记录校验失败且句柄回退不可用：{error:#}"));
+        }
+        decode_directory_attributes(volume, bytes, reference)
+    }
+
+    fn decode_current_record_header<'a>(
+        volume: &Volume,
+        response: &'a mut [u8],
+        reference: u64,
+    ) -> Result<Option<&'a mut [u8]>> {
+        let number = reference & RECORD_MASK;
+        let returned = read_u64(response, 0)?;
+        let length = read_u32(response, 8)? as usize;
+        let returned_number = returned & RECORD_MASK;
+        ensure!(
+            returned_number <= number && length == volume.record,
+            "脱机记录返回范围无效"
+        );
+        // NTFS returns the nearest previous in-use record if the requested
+        // ordinal is unused. A matching ordinal can also have been reused.
+        if returned_number < number {
+            return Ok(None);
+        }
+        let bytes = response
+            .get_mut(12..12 + length)
+            .context("脱机记录不完整")?;
+        let sequence = read_u16(bytes, 16)? as u64;
+        ensure!(
+            bytes.get(..4) == Some(b"FILE")
+                && read_u32(bytes, 44)? as u64 == number
+                && read_u32(bytes, 28)? as usize == length
+                && (returned >> 48 == 0 || returned >> 48 == sequence)
+                && length.is_multiple_of(volume.sector),
+            "脱机记录头格式或序列无效"
+        );
+        if sequence != reference >> 48 || read_u16(bytes, 22)? & 1 == 0 {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn validate_current_record_usa(volume: &Volume, bytes: &mut [u8]) -> Result<()> {
+        let first = read_u16(bytes, 20)? as usize;
+        let used = read_u32(bytes, 24)? as usize;
+        let usa = read_u16(bytes, 4)? as usize;
+        let usa_count = read_u16(bytes, 6)? as usize;
+        ensure!(
+            bytes.len().is_multiple_of(volume.sector)
+                && usa_count == bytes.len() / volume.sector + 1
+                && usa >= 8
+                && usa + usa_count * 2 <= first
+                && first <= used
+                && used <= bytes.len(),
+            "脱机记录 USA 几何或有效区间无效"
+        );
+        // The IOCTL supplies a record with slack through BytesAllocated.
+        // Only BytesInUse is interpreted by the attribute parser. Sector
+        // tails in unused slack can contain arbitrary values, even when
+        // the active part of the record has already had its USA applied.
+        ensure!(
+            used % volume.sector != volume.sector - 1,
+            "脱机记录有效区间截断了 USA 扇区尾部"
+        );
+        let active_tails = used / volume.sector;
+        let marker = read_u16(bytes, usa)?;
+        let mut fixed = 0;
+        let mut protected = 0;
+        for sector in 1..=active_tails {
+            let tail = read_u16(bytes, sector * volume.sector - 2)?;
+            fixed += usize::from(tail == read_u16(bytes, usa + sector * 2)?);
+            protected += usize::from(tail == marker);
+        }
+        if fixed != active_tails {
+            ensure!(
+                protected == active_tails,
+                "脱机记录 USA 扇区状态不一致（已修复 {fixed}，签名匹配 {protected}，有效尾部 {active_tails}）"
+            );
+            for sector in 1..=active_tails {
+                let tail = sector * volume.sector - 2;
+                let replacement = read_u16(bytes, usa + sector * 2)?.to_le_bytes();
+                bytes[tail..tail + 2].copy_from_slice(&replacement);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn decode_current_directory(
+        volume: &mut Volume,
+        response: &mut [u8],
+        reference: u64,
+    ) -> Result<Option<(u64, String)>> {
+        let bytes = decode_current_record_header(volume, response, reference)?
+            .context("脱机目录已不存在或引用已变化")?;
+        validate_current_record_usa(volume, bytes)?;
+        decode_directory_attributes(volume, bytes, reference)
+    }
+
+    fn decode_directory_attributes(
+        volume: &mut Volume,
+        bytes: &[u8],
+        reference: u64,
+    ) -> Result<Option<(u64, String)>> {
+        let number = reference & RECORD_MASK;
+        let flags = read_u16(bytes, 22)?;
+        let base = read_u64(bytes, 32)?;
+        ensure!(
+            base == 0 && flags & 3 == 3,
+            "脱机父目录不是 NTFS 目录主记录（FRN {reference:016X}，flags {flags:04X}，base {base:016X}）"
+        );
+        if number == 5 {
+            return Ok(Some((0, String::new())));
+        }
+        let mut arena = Vec::new();
+        let mut links = Vec::new();
+        let record = parse_fixed_record(
+            volume,
+            bytes,
+            number,
+            false,
+            Some(NameSink {
+                arena: &mut arena,
+                links: &mut links,
+            }),
+        )?
+        .context("脱机目录已失效")?;
+        // Index allocation/bitmap extensions do not affect the directory
+        // name or its reparse/metadata fields. A name or standard-information
+        // extension, in contrast, requires full MFT validation.
+        ensure!(
+            !record
+                .references
+                .iter()
+                .any(|&(kind, item)| matches!(kind, 0x10 | 0x30) && item != reference),
+            "脱机父目录存在未验证的标准属性或名称扩展（FRN {reference:016X}）"
+        );
+        let attributes = record.attributes.context("脱机目录缺少标准属性")?;
+        if attributes & ATTR_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        ensure!(links.len() == 1, "脱机目录没有唯一可验证的 Win32 父项");
+        let link = &links[0];
+        let name = std::str::from_utf8(&arena[link.start as usize..][..link.length as usize])?;
+        ensure!(
+            link.parent >> 48 != 0 && !name.contains(':'),
+            "脱机目录父项或名称无效"
+        );
+        Ok(Some((link.parent, name.to_owned())))
+    }
+
+    fn offline_parent_path(
+        volume: &mut Volume,
+        reference: u64,
+        root: &str,
+        changed: &HashSet<u64>,
+        cache: &mut HashMap<u64, Option<String>>,
+        started: Instant,
+    ) -> Result<Option<String>> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = reference;
+        let mut path = loop {
+            if !public_file_reference(current) {
+                break None;
+            }
+            if let Some(path) = cache.get(&current) {
+                break path.clone();
+            }
+            // If an indirectly traversed ancestor was renamed/deleted, its
+            // namespace records cover the old/new trees. Do not guess an
+            // intermediate historical path from a current MFT record.
+            if changed.contains(&current) {
+                break None;
+            }
+            offline_deadline(started)?;
+            ensure!(
+                chain.len() < 1024 && seen.insert(current),
+                "脱机目录父链无效"
+            );
+            let Some((parent, name)) =
+                read_current_directory(volume, current).with_context(|| {
+                    format!("{}: 无法解析脱机目录 FRN {current:016X}", volume.drive)
+                })?
+            else {
+                cache.insert(current, None);
+                break None;
+            };
+            if current & RECORD_MASK == 5 {
+                cache.insert(current, Some(root.to_owned()));
+                break Some(root.to_owned());
+            }
+            chain.push((current, name));
+            current = parent;
+        };
+        for (reference, name) in chain.into_iter().rev() {
+            if let Some(path) = &mut path {
+                if !path.ends_with('\\') {
+                    path.push('\\');
+                }
+                path.push_str(&name);
+                ensure!(path.len() <= 32_768, "脱机路径超过容量上限");
+            }
+            cache.insert(reference, path.clone());
+        }
+        Ok(path)
+    }
+
+    fn prove_no_external_alias(volume: &mut Volume, reference: u64) -> Result<()> {
+        let mut response = read_current_record(volume, reference)?;
+        let Some(names) = current_regular_file_names(volume, &mut response, reference)? else {
+            return Ok(());
+        };
+        if names == 1 {
+            return Ok(());
+        }
+        let file = match open_exact_file(volume, reference) {
+            Ok(file) => file,
+            Err(error) => {
+                // A temporary file can disappear after the raw record read.
+                // Opening by ID can also fail for other reasons, so require
+                // a second exact raw record proof before treating it as gone.
+                let mut latest = read_current_record(volume, reference)?;
+                if current_regular_file_names(volume, &mut latest, reference)?.is_none() {
+                    return Ok(());
+                }
+                return Err(error).with_context(|| {
+                    format!("无法按 FRN {reference:016X} 打开具有 {names} 个名称的脱机文件")
+                });
+            }
+        };
+        verify_single_live_link(&file, volume.serial, reference)
+    }
+
+    fn current_regular_file_names(
+        volume: &Volume,
+        response: &mut [u8],
+        reference: u64,
+    ) -> Result<Option<u16>> {
+        let Some(bytes) = decode_current_record_header(volume, response, reference)? else {
+            return Ok(None);
+        };
+        let flags = read_u16(bytes, 22)?;
+        let base = read_u64(bytes, 32)?;
+        ensure!(
+            flags & 2 == 0 && base == 0,
+            "待验证的脱机文件不是普通主记录（FRN {reference:016X}，flags {flags:04X}，base {base:016X}）"
+        );
+        Ok(Some(read_u16(bytes, 18)?))
+    }
+
+    fn open_exact_file(volume: &Volume, reference: u64) -> std::io::Result<File> {
+        use std::{mem::size_of, ptr};
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+        let mut id = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            ..Default::default()
+        };
+        id.Anonymous.FileId = reference as i64;
+        let handle = unsafe {
+            OpenFileById(
+                volume.file.as_raw_handle(),
+                &id,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    }
+
+    fn handle_file_identity(
+        file: &File,
+    ) -> Result<windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let mut identity = FILE_ID_INFO::default();
+        ensure!(
+            unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileIdInfo,
+                    (&mut identity as *mut FILE_ID_INFO).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            } != 0,
+            "无法核验脱机文件身份：{}",
+            std::io::Error::last_os_error()
+        );
+        Ok(identity)
+    }
+
+    fn verify_single_live_link(file: &File, volume_serial: u64, reference: u64) -> Result<()> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let identity = handle_file_identity(file)?;
+        let mut standard = FILE_STANDARD_INFO::default();
+        ensure!(
+            unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileStandardInfo,
+                    (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                    size_of::<FILE_STANDARD_INFO>() as u32,
+                )
+            } != 0,
+            "无法核验脱机文件硬链接数：{}",
+            std::io::Error::last_os_error()
+        );
+        check_single_link_identity(&identity, &standard, volume_serial, reference)
+    }
+
+    fn check_single_link_identity(
+        identity: &windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO,
+        standard: &windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO,
+        volume_serial: u64,
+        reference: u64,
+    ) -> Result<()> {
+        ensure!(
+            identity.VolumeSerialNumber == volume_serial
+                && identity.FileId.Identifier[..8] == reference.to_le_bytes()
+                && identity.FileId.Identifier[8..] == [0; 8],
+            "脱机文件句柄身份不符（FRN {reference:016X}）"
+        );
+        ensure!(
+            standard.NumberOfLinks == 1 && !standard.Directory && !standard.DeletePending,
+            "脱机文件可能有未回放的硬链接或正在删除（FRN {reference:016X}，链接数 {}）",
+            standard.NumberOfLinks
+        );
+        Ok(())
+    }
+
+    fn normalized_dos_directory(value: &str, drive: char) -> Result<PathBuf> {
+        let path = value
+            .strip_prefix(r"\\?\")
+            .context("脱机目录未返回规范 DOS 路径")?;
+        let root = format!("{drive}:\\");
+        ensure!(
+            path.get(..root.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root)),
+            "脱机目录规范路径不在预期卷"
+        );
+        let tail = &path[root.len()..];
+        ensure!(
+            tail.is_empty()
+                || tail.split('\\').all(|part| {
+                    !part.is_empty()
+                        && !matches!(part, "." | "..")
+                        && !part.contains(['\0', '/', ':'])
+                }),
+            "脱机目录规范路径包含无效组件"
+        );
+        Ok(PathBuf::from(path))
+    }
+
+    fn handle_dos_directory(file: &File, drive: char) -> Result<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+        };
+        let mut path = vec![0u16; 32_768];
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                FILE_NAME_NORMALIZED, // DOS volume names are the default.
+            )
+        } as usize;
+        ensure!(
+            length > 0 && length < path.len(),
+            "无法读取脱机目录规范路径：{}",
+            std::io::Error::last_os_error()
+        );
+        normalized_dos_directory(&String::from_utf16(&path[..length])?, drive)
+    }
+
+    fn open_directory_path(path: &Path) -> std::io::Result<File> {
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+        let wide = engine::long_wide(path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    }
+
+    fn handle_directory_identity(file: &File, serial: u64) -> Result<(u64, bool)> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let id = handle_file_identity(file)?;
+        ensure!(
+            id.VolumeSerialNumber == serial && id.FileId.Identifier[8..] == [0; 8],
+            "脱机目录句柄卷身份或文件 ID 格式不符"
+        );
+        let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into()?);
+        ensure!(reference >> 48 != 0, "脱机目录句柄缺少完整文件引用");
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        ensure!(
+            unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileAttributeTagInfo,
+                    (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                    size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            } != 0,
+            "无法读取脱机目录属性：{}",
+            std::io::Error::last_os_error()
+        );
+        ensure!(
+            tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            "脱机目录引用不再是目录"
+        );
+        Ok((
+            reference,
+            tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        ))
+    }
+
+    fn directory_parent_by_handle(
+        volume: &Volume,
+        reference: u64,
+    ) -> Result<Option<(u64, String)>> {
+        let opened = open_exact_file(volume, reference).context("无法按文件引用打开脱机目录")?;
+        let (actual, reparse) = handle_directory_identity(&opened, volume.serial)?;
+        ensure!(actual == reference, "按引用打开的脱机目录身份不符");
+        if reparse {
+            return Ok(None);
+        }
+        let path = handle_dos_directory(&opened, volume.drive)?;
+        let reopened = open_directory_path(&path).context("无法按规范路径重开脱机目录")?;
+        ensure!(
+            handle_directory_identity(&reopened, volume.serial)? == (reference, false),
+            "重开的脱机目录身份已变化"
+        );
+        let Some(parent) = path.parent() else {
+            ensure!(
+                reference & RECORD_MASK == 5
+                    && handle_dos_directory(&reopened, volume.drive)? == path,
+                "脱机目录规范路径无法锚定卷根"
+            );
+            return Ok(Some((0, String::new())));
+        };
+        ensure!(
+            reference & RECORD_MASK != 5,
+            "脱机卷根返回了非根目录规范路径"
+        );
+        let leaf = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("脱机目录缺少规范叶名")?;
+        let parent_handle = open_directory_path(parent).context("无法打开脱机目录的规范父项")?;
+        let (parent_ref, parent_reparse) =
+            handle_directory_identity(&parent_handle, volume.serial)?;
+        ensure!(
+            parent_ref != reference && !parent_reparse,
+            "脱机目录规范父项不是普通目录"
+        );
+        let parent_path = handle_dos_directory(&parent_handle, volume.drive)?;
+        ensure!(
+            path_key(parent_path.to_str().context("脱机父项路径编码无效")?)
+                == path_key(parent.to_str().context("脱机目录父项编码无效")?)
+                && handle_dos_directory(&opened, volume.drive)? == path
+                && handle_dos_directory(&reopened, volume.drive)? == path,
+            "脱机目录或父项路径在句柄核验期间变化"
+        );
+        // Keep the exact parent FRN so the caller still checks every changed,
+        // reserved and reparse ancestor while constructing the replay path.
+        Ok(Some((parent_ref, leaf.to_owned())))
+    }
+
+    pub(super) fn replay_paths(
+        options: &ScanOptions,
+        cursors: &[JournalCursor],
+    ) -> Result<JournalReplay> {
+        offline_rescan_roots(options, cursors)?;
+        engine::prepare_path_keys()?;
+        let excluded: Vec<_> = options
+            .excluded
+            .iter()
+            .map(|path| {
+                let path = std::path::absolute(path)?;
+                Ok(path_key(
+                    path.to_str().context("脱机索引排除项不是可验证的路径")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let started = Instant::now();
+        let mut changed_paths = BTreeMap::<String, bool>::new();
+        let mut path_bytes = 0usize;
+        let mut remaining_bytes = OFFLINE_USN_BYTES;
+        let mut remaining_records = OFFLINE_RECORD_LIMIT;
+        let mut replay = JournalReplay {
+            cursors: Vec::new(),
+            changes: Vec::new(),
+        };
+        for cursor in cursors {
+            offline_deadline(started)?;
+            let mut volume = Volume::open(cursor.drive)?;
+            let end = volume.checkpoint()?;
+            ensure!(
+                volume.serial == cursor.volume_serial
+                    && end.id == cursor.journal_id
+                    && cursor.next_usn >= end.first
+                    && cursor.next_usn <= end.next
+                    && end.next <= i64::MAX as u64,
+                "脱机卷或 USN 日志身份、有效区间改变"
+            );
+            remaining_bytes = remaining_bytes
+                .checked_sub(end.next - cursor.next_usn)
+                .context("脱机日志字节范围过大")?;
+            let records =
+                read_offline_records(&mut volume, cursor, end, &mut remaining_records, started)?;
+            let namespace = offline_namespace(&records)?;
+            let file_metadata: HashSet<_> = records
+                .iter()
+                .filter(|record| {
+                    !record.directory
+                        && record.reason
+                            & !(REASON_CLOSE
+                                | REASON_CREATE
+                                | REASON_DELETE
+                                | REASON_OLD_NAME
+                                | REASON_NEW_NAME
+                                | REASON_HARD_LINK)
+                            != 0
+                })
+                .map(|record| record.reference)
+                .collect();
+            let root = format!("{}:\\", cursor.drive);
+            let mut cache = HashMap::new();
+            let mut aliases_to_verify = HashSet::new();
+            let mut directories = HashSet::new();
+            let mut file_paths = Vec::new();
+            for record in records {
+                // Hard-link journal records do not always prove all affected
+                // names. Preserve the full rebuild fallback for topology edits.
+                ensure!(
+                    record.reason & REASON_HARD_LINK == 0,
+                    "脱机期间发生无法枚举旧路径的硬链接变动"
+                );
+                let Some(mut path) = offline_parent_path(
+                    &mut volume,
+                    record.parent,
+                    &root,
+                    &namespace,
+                    &mut cache,
+                    started,
+                )?
+                else {
+                    if file_metadata.contains(&record.reference) {
+                        aliases_to_verify.insert(record.reference);
+                    }
+                    continue;
+                };
+                if !path.ends_with('\\') {
+                    path.push('\\');
+                }
+                path.push_str(&record.name);
+                ensure!(path.len() <= 32_768, "脱机路径超过容量上限");
+                let key = path_key(&path);
+                if excluded.iter().any(|excluded| within(&key, excluded)) {
+                    if file_metadata.contains(&record.reference) {
+                        aliases_to_verify.insert(record.reference);
+                    }
+                    continue;
+                }
+                let is_namespace = record.reason & NAMESPACE_REASONS != 0;
+                if record.directory {
+                    directories.insert(key);
+                } else if file_metadata.contains(&record.reference) {
+                    if is_namespace {
+                        aliases_to_verify.insert(record.reference);
+                    } else {
+                        file_paths.push((record.reference, key));
+                    }
+                }
+                let length = path.len();
+                match changed_paths.entry(path) {
+                    std::collections::btree_map::Entry::Occupied(mut current) => {
+                        *current.get_mut() |= is_namespace;
+                    }
+                    std::collections::btree_map::Entry::Vacant(current) => {
+                        current.insert(is_namespace);
+                        path_bytes += length;
+                    }
+                }
+                ensure!(
+                    changed_paths.len() <= OFFLINE_PATH_LIMIT && path_bytes <= OFFLINE_PATH_BYTES,
+                    "脱机变动路径过多"
+                );
+            }
+            // A directory refresh can replace a whole subtree and suppress
+            // a child path, even for a metadata event that could not be
+            // classified as a metadata-only update. Its scan does not
+            // expand aliases outside the subtree.
+            for (reference, path) in file_paths {
+                if Path::new(&path).ancestors().skip(1).any(|parent| {
+                    parent
+                        .to_str()
+                        .is_some_and(|parent| directories.contains(parent))
+                }) {
+                    aliases_to_verify.insert(reference);
+                }
+            }
+            for reference in aliases_to_verify {
+                offline_deadline(started)?;
+                prove_no_external_alias(&mut volume, reference).with_context(|| {
+                    format!(
+                        "{}: 无法证明脱机文件硬链接范围（FRN {reference:016X}）",
+                        cursor.drive
+                    )
+                })?;
+            }
+            let checked = volume.checkpoint()?;
+            ensure!(
+                checked.id == end.id && checked.first <= end.next && checked.next >= end.next,
+                "脱机路径解析期间 USN 日志已重置或覆盖"
+            );
+            replay.cursors.push(JournalCursor {
+                next_usn: end.next,
+                ..cursor.clone()
+            });
+        }
+        replay.changes = changed_paths
+            .into_iter()
+            .map(|(path, namespace)| JournalChange { path, namespace })
+            .collect();
+        Ok(replay)
+    }
+
     pub(super) fn scan_volume(
         letter: char,
         options: &ScanOptions,
         cancel: &AtomicBool,
         progress: &dyn Fn(ScanProgress),
-    ) -> Result<(Index, u64, u64, Vec<StageMarker>)> {
+    ) -> Result<(Index, u64, u64, Vec<StageMarker>, JournalCursor)> {
         let started = Instant::now();
         let mut stages = vec![marker("volume-open", started, &[])];
         let mut volume = Volume::open(letter)?;
@@ -1674,7 +2584,7 @@ mod windows {
         ));
         let end = volume.checkpoint()?;
         ensure!(
-            end.id == checkpoint.id && checkpoint.next >= end.first,
+            end.id == checkpoint.id && checkpoint.next >= end.first && checkpoint.next <= end.next,
             "MFT 扫描期间 USN 日志已重置或覆盖，不能确保一致性"
         );
         let replayed = replay_journal(
@@ -1689,7 +2599,13 @@ mod windows {
         )?;
         stages.push(index_marker("usn-replay-complete", started, &index));
         index.stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok((index, record_count, replayed, stages))
+        let cursor = JournalCursor {
+            drive: letter,
+            volume_serial: volume.serial,
+            journal_id: end.id,
+            next_usn: end.next,
+        };
+        Ok((index, record_count, replayed, stages, cursor))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1798,6 +2714,64 @@ mod windows {
     #[cfg(test)]
     mod parser_tests {
         use super::*;
+
+        #[test]
+        fn offline_normalized_directory_path_requires_the_same_dos_volume() {
+            let root = normalized_dos_directory(r"\\?\C:\", 'C').unwrap();
+            assert!(root.parent().is_none());
+            let path = normalized_dos_directory(r"\\?\c:\外层\叶目录", 'C').unwrap();
+            assert_eq!(
+                path.file_name().and_then(|part| part.to_str()),
+                Some("叶目录")
+            );
+            assert_eq!(path.parent().and_then(Path::to_str), Some(r"c:\外层"));
+            for invalid in [
+                r"\\?\D:\other",
+                r"\\?\UNC\server\share",
+                r"\\?\Volume{123}\leaf",
+                r"C:\plain",
+                r"\\?\C:\x\..\y",
+                r"\\?\C:\x\\y",
+                r"\\?\C:\file:stream",
+            ] {
+                assert!(normalized_dos_directory(invalid, 'C').is_err(), "{invalid}");
+            }
+        }
+
+        #[test]
+        fn offline_namespace_requires_old_and_new_paths_and_an_anchored_tree() {
+            let root = (9u64 << 48) | 5;
+            let first = (2u64 << 48) | 20;
+            let second = (3u64 << 48) | 21;
+            let change = |reference, parent, reason| JournalRecord {
+                reference,
+                parent,
+                reason,
+                directory: true,
+                name: "目录".to_owned(),
+            };
+            assert_eq!(
+                offline_namespace(&[
+                    change(first, root, REASON_OLD_NAME),
+                    change(first, root, REASON_OLD_NAME | REASON_NEW_NAME),
+                    change(second, first, REASON_DELETE | REASON_CLOSE),
+                ])
+                .unwrap(),
+                HashSet::from([first, second]),
+            );
+            assert!(
+                offline_namespace(&[change(first, root, REASON_OLD_NAME | REASON_NEW_NAME)])
+                    .is_err()
+            );
+            assert!(offline_namespace(&[change(first, root, REASON_OLD_NAME)]).is_err());
+            assert!(
+                offline_namespace(&[
+                    change(first, second, REASON_DELETE),
+                    change(second, first, REASON_DELETE),
+                ])
+                .is_err()
+            );
+        }
         #[test]
         fn reserved_segments_and_descendants_are_structural_not_name_filters() {
             let root = (9u64 << 48) | 5;
@@ -1878,6 +2852,8 @@ mod windows {
         fn volume() -> Volume {
             Volume {
                 file: tempfile::tempfile().unwrap(),
+                drive: 'C',
+                serial: 0,
                 sector: 512,
                 cluster: 4096,
                 record: 1024,
@@ -1931,6 +2907,104 @@ mod windows {
             output
         }
 
+        #[test]
+        fn offline_directory_decoder_requires_full_reference_and_proves_reparse() {
+            let mut bytes = fixed_ioctl_fixture();
+            bytes[22..24].copy_from_slice(&3u16.to_le_bytes());
+            let expected = (7u64 << 48) | 42;
+            let parent = (9u64 << 48) | 5;
+            assert_eq!(
+                decode_current_directory(&mut volume(), &mut ioctl_response(&bytes, 42), expected)
+                    .unwrap(),
+                Some((parent, "中文文档.txt".to_owned())),
+            );
+            assert!(
+                decode_current_directory(&mut volume(), &mut ioctl_response(&bytes, 41), expected)
+                    .is_err()
+            );
+            assert!(
+                decode_current_directory(
+                    &mut volume(),
+                    &mut ioctl_response(&bytes, 42),
+                    expected + (1 << 48)
+                )
+                .is_err()
+            );
+            let first = read_u16(&bytes, 20).unwrap() as usize;
+            bytes[first + 56..first + 60]
+                .copy_from_slice(&(ATTR_DIRECTORY | ATTR_REPARSE_POINT).to_le_bytes());
+            assert_eq!(
+                decode_current_directory(&mut volume(), &mut ioctl_response(&bytes, 42), expected)
+                    .unwrap(),
+                None,
+            );
+        }
+
+        #[test]
+        fn offline_directory_decoder_accepts_both_usa_forms_but_rejects_torn_records() {
+            let mut fixed = fixed_ioctl_fixture();
+            fixed[22..24].copy_from_slice(&3u16.to_le_bytes());
+            fixed[24..28].copy_from_slice(&1024u32.to_le_bytes());
+            let expected = (7u64 << 48) | 42;
+            let mut protected = fixed.clone();
+            let usa = read_u16(&fixed, 4).unwrap() as usize;
+            let marker = read_u16(&fixed, usa).unwrap().to_le_bytes();
+            protected[510..512].copy_from_slice(&marker);
+            protected[1022..1024].copy_from_slice(&marker);
+            assert_eq!(
+                decode_current_directory(
+                    &mut volume(),
+                    &mut ioctl_response(&protected, 42),
+                    expected
+                )
+                .unwrap(),
+                decode_current_directory(&mut volume(), &mut ioctl_response(&fixed, 42), expected)
+                    .unwrap(),
+            );
+            protected[510..512].copy_from_slice(&fixed[510..512]);
+            assert!(
+                decode_current_directory(
+                    &mut volume(),
+                    &mut ioctl_response(&protected, 42),
+                    expected
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("USA 扇区状态不一致")
+            );
+            protected[510..512].copy_from_slice(&[1, 2]);
+            assert!(
+                decode_current_directory(
+                    &mut volume(),
+                    &mut ioctl_response(&protected, 42),
+                    expected
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn offline_directory_decoder_ignores_usa_tails_only_in_unused_slack() {
+            let mut record = fixed_ioctl_fixture();
+            record[22..24].copy_from_slice(&3u16.to_le_bytes());
+            record[24..28].copy_from_slice(&472u32.to_le_bytes());
+            record[510..512].copy_from_slice(&[0x11, 0x22]);
+            record[1022..1024].copy_from_slice(&4423u16.to_le_bytes());
+            let expected = (7u64 << 48) | 42;
+            assert_eq!(
+                decode_current_directory(&mut volume(), &mut ioctl_response(&record, 42), expected)
+                    .unwrap(),
+                Some(((9u64 << 48) | 5, "中文文档.txt".to_owned())),
+            );
+            record[24..28].copy_from_slice(&511u32.to_le_bytes());
+            assert!(
+                decode_current_directory(&mut volume(), &mut ioctl_response(&record, 42), expected)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("截断了 USA 扇区尾部")
+            );
+        }
+
         fn duplicate_filename(record: &mut [u8], namespace: u8) {
             let first = read_u16(record, 20).unwrap() as usize;
             let name_start = first + read_u32(record, first + 4).unwrap() as usize;
@@ -1946,6 +3020,84 @@ mod windows {
             record[24..28].copy_from_slice(&((used + length) as u32).to_le_bytes());
             let count = read_u16(record, 18).unwrap() + 1;
             record[18..20].copy_from_slice(&count.to_le_bytes());
+        }
+
+        #[test]
+        fn offline_hardlink_guard_requires_single_live_link_and_exact_handle_identity() {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FILE_STANDARD_INFO};
+            let reference = (7u64 << 48) | 42;
+            let serial = 0x9876_1234;
+            let mut identity = FILE_ID_INFO {
+                VolumeSerialNumber: serial,
+                ..Default::default()
+            };
+            identity.FileId.Identifier[..8].copy_from_slice(&reference.to_le_bytes());
+            let mut standard = FILE_STANDARD_INFO {
+                NumberOfLinks: 1,
+                ..Default::default()
+            };
+            check_single_link_identity(&identity, &standard, serial, reference).unwrap();
+            assert!(
+                check_single_link_identity(&identity, &standard, serial + 1, reference).is_err()
+            );
+            assert!(
+                check_single_link_identity(&identity, &standard, serial, reference + (1 << 48))
+                    .is_err()
+            );
+            identity.FileId.Identifier[8] = 1;
+            assert!(check_single_link_identity(&identity, &standard, serial, reference).is_err());
+            identity.FileId.Identifier[8] = 0;
+            standard.NumberOfLinks = 2;
+            assert!(check_single_link_identity(&identity, &standard, serial, reference).is_err());
+            standard.NumberOfLinks = 1;
+            standard.DeletePending = true;
+            assert!(check_single_link_identity(&identity, &standard, serial, reference).is_err());
+            standard.DeletePending = false;
+            standard.Directory = true;
+            assert!(check_single_link_identity(&identity, &standard, serial, reference).is_err());
+        }
+
+        #[test]
+        fn offline_alias_guard_classifies_identity_and_single_name_before_usa() {
+            let reference = (7u64 << 48) | 42;
+            let mut single = fixed_ioctl_fixture();
+            single[24..28].copy_from_slice(&600u32.to_le_bytes());
+            single[510..512].copy_from_slice(&4423u16.to_le_bytes());
+            assert_eq!(
+                current_regular_file_names(&volume(), &mut ioctl_response(&single, 42), reference)
+                    .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                current_regular_file_names(&volume(), &mut ioctl_response(&single, 41), reference)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                current_regular_file_names(
+                    &volume(),
+                    &mut ioctl_response(&single, 42),
+                    reference + (1 << 48)
+                )
+                .unwrap(),
+                None
+            );
+            assert!(
+                decode_current_directory(
+                    &mut volume(),
+                    &mut ioctl_response(&single, 42),
+                    reference
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("USA 扇区状态不一致")
+            );
+            duplicate_filename(&mut single, 2);
+            assert_eq!(
+                current_regular_file_names(&volume(), &mut ioctl_response(&single, 42), reference)
+                    .unwrap(),
+                Some(2)
+            );
         }
 
         #[test]
@@ -2417,6 +3569,54 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_scope_separates_roots_with_and_without_journal_cursors() {
+        let scope = ScanOptions {
+            roots: vec!["C:\\".into(), "G:\\".into()],
+            excluded: Vec::new(),
+            include_hidden: true,
+        };
+        let c = JournalCursor {
+            drive: 'C',
+            volume_serial: 1,
+            journal_id: 2,
+            next_usn: 3,
+        };
+        let g = JournalCursor {
+            drive: 'G',
+            ..c.clone()
+        };
+        assert_eq!(
+            offline_rescan_roots(&scope, std::slice::from_ref(&c)).unwrap(),
+            vec![PathBuf::from("G:\\")]
+        );
+        assert!(
+            offline_rescan_roots(&scope, &[g, c.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(offline_rescan_roots(&scope, &[]).is_err());
+        assert!(offline_rescan_roots(&scope, &[c.clone(), c.clone()]).is_err());
+        assert!(
+            offline_rescan_roots(
+                &scope,
+                &[JournalCursor {
+                    drive: 'X',
+                    ..c.clone()
+                }]
+            )
+            .is_err()
+        );
+        for roots in [vec!["C:\\", "c:\\"], vec!["C:\\", "G:\\child"]] {
+            let invalid = ScanOptions {
+                roots: roots.into_iter().map(PathBuf::from).collect(),
+                ..scope.clone()
+            };
+            assert!(offline_rescan_roots(&invalid, std::slice::from_ref(&c)).is_err());
+        }
+    }
     #[test]
     fn runlist_handles_negative_deltas_and_rejects_sparse_or_truncated() {
         assert_eq!(

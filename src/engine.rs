@@ -208,6 +208,7 @@ pub struct NameOrderStats {
     pub base_capacity_bytes: usize,
     pub dirty_capacity_bytes: usize,
     pub bitmap_capacity_bytes: usize,
+    pub typed_prefix_capacity_bytes: usize,
     pub buffer_capacity_bytes: usize,
     // Separate from buffer_capacity_bytes: estimated_bytes counts this
     // optional comparison-key allocation independently, exactly once.
@@ -239,6 +240,7 @@ struct NameOrderCache {
     base: Arc<Vec<u32>>,
     dirty_ids: Arc<Vec<u32>>,
     dirty_words: Arc<Vec<u64>>,
+    typed_prefix: Option<Arc<crate::query::TypedNamePrefix>>,
     stats: NameOrderStats,
 }
 
@@ -250,12 +252,19 @@ impl NameOrderCache {
         stats.base_capacity_bytes = self.base.capacity() * 4;
         stats.dirty_capacity_bytes = self.dirty_ids.capacity() * 4;
         stats.bitmap_capacity_bytes = self.dirty_words.capacity() * 8;
-        stats.buffer_capacity_bytes =
-            stats.base_capacity_bytes + stats.dirty_capacity_bytes + stats.bitmap_capacity_bytes;
+        stats.typed_prefix_capacity_bytes = self
+            .typed_prefix
+            .as_ref()
+            .map_or(0, |prefix| prefix.capacity_bytes());
+        stats.buffer_capacity_bytes = stats.base_capacity_bytes
+            + stats.dirty_capacity_bytes
+            + stats.bitmap_capacity_bytes
+            + stats.typed_prefix_capacity_bytes;
         stats
     }
 
     fn mark_dirty(&mut self, id: usize) {
+        self.typed_prefix = None;
         if !self.built {
             return;
         }
@@ -344,6 +353,43 @@ impl Index {
         directories: Vec<String>,
         stats: IndexStats,
     ) -> Result<Self> {
+        Self::from_parts_inner(entries, names, directories, stats, false)
+    }
+
+    /// Build a small, in-memory searchable view of Windows launch entries.
+    /// The display name may contain punctuation unavailable in a file name.
+    pub fn from_application_entries(
+        rows: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self> {
+        let mut names = String::new();
+        let mut entries = Vec::new();
+        let mut targets = Vec::new();
+        for (name, target) in rows {
+            entries.push(Entry {
+                name_start: u32::try_from(names.len())?,
+                name_len: u32::try_from(name.len())?,
+                parent: u32::try_from(targets.len())?,
+                attributes: 0,
+                size: 0,
+                modified: 0,
+            });
+            names.push_str(&name);
+            targets.push(target);
+        }
+        let stats = IndexStats {
+            files: entries.len() as u64,
+            ..Default::default()
+        };
+        Self::from_parts_inner(entries, names, targets, stats, true)
+    }
+
+    fn from_parts_inner(
+        entries: Vec<Entry>,
+        names: String,
+        directories: Vec<String>,
+        stats: IndexStats,
+        allow_display_names: bool,
+    ) -> Result<Self> {
         ensure!(
             entries.len() <= u32::MAX as usize
                 && names.len() <= u32::MAX as usize
@@ -372,7 +418,11 @@ impl Index {
                     && !name.is_empty()
                     && name != "."
                     && name != ".."
-                    && memchr::memchr3(0, b'/', b'\\', name.as_bytes()).is_none(),
+                    && if allow_display_names {
+                        !name.contains('\0')
+                    } else {
+                        memchr::memchr3(0, b'/', b'\\', name.as_bytes()).is_none()
+                    },
                 "索引记录无效"
             );
             if entry.attributes & ATTR_DELETED == 0 {
@@ -441,6 +491,7 @@ impl Index {
         drop(name_grams);
         self.name_prefixes.take();
         self.name_grams.take();
+        self.clear_typed_name_prefix();
         self.incremental = IncrementalState::default();
         let names_offset = self.names.len() as u32;
         let parent_offset = self.directories.len() as u32;
@@ -514,6 +565,32 @@ impl Index {
             .built
     }
 
+    pub(crate) fn typed_name_prefix(&self) -> Option<Arc<crate::query::TypedNamePrefix>> {
+        self.name_order.lock().ok()?.typed_prefix.clone()
+    }
+
+    pub(crate) fn publish_typed_name_prefix(&self, prefix: Arc<crate::query::TypedNamePrefix>) {
+        if let Ok(mut cache) = self.name_order.lock()
+            && cache
+                .typed_prefix
+                .as_ref()
+                .is_none_or(|old| old.limit < prefix.limit)
+        {
+            cache.typed_prefix = Some(prefix);
+        }
+    }
+
+    fn clear_typed_name_prefix(&mut self) {
+        self.name_order
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .typed_prefix = None;
+    }
+
+    pub(crate) fn existing_name_gram(&self) -> Option<&crate::name_gram::NameGram> {
+        self.name_grams.get()?.as_ref()
+    }
+
     pub(crate) fn name_gram_snapshot(&self) -> Option<&crate::name_gram::NameGram> {
         if self.entries.len() < crate::parallel::MIN_PARALLEL_ENTRIES {
             return None;
@@ -567,7 +644,7 @@ impl Index {
                     let start = entry.name_start as usize;
                     let end = start.checked_add(entry.name_len as usize).ok_or(())?;
                     let name = self.names.get(start..end).ok_or(())?;
-                    *key = crate::query::name_prefix_key(name);
+                    *key = crate::query::name_prefix_key(name, entry.attributes);
                     Ok(())
                 };
                 if let Some(pool) = crate::parallel::pool(self.entries.len()) {
@@ -581,7 +658,7 @@ impl Index {
             .as_deref()
     }
 
-    fn append_name_prefix(&mut self, name: &str) {
+    fn append_name_prefix(&mut self, name: &str, attributes: u32) {
         if let Some(cache) = self.name_prefixes.get_mut()
             && let Some(keys) = cache
         {
@@ -594,7 +671,7 @@ impl Index {
             if reserve_failed {
                 *cache = None;
             } else {
-                keys.push(crate::query::name_prefix_key(name));
+                keys.push(crate::query::name_prefix_key(name, attributes));
             }
         }
     }
@@ -727,6 +804,7 @@ impl Index {
             .name_order
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.typed_prefix = None;
         if !cache.built {
             return;
         }
@@ -863,7 +941,7 @@ impl Index {
             modified,
         });
         self.names.push_str(name);
-        self.append_name_prefix(name);
+        self.append_name_prefix(name, attributes);
         self.append_name_gram(name, parent);
         self.name_order
             .get_mut()
@@ -885,10 +963,10 @@ impl Index {
                 *impact = ChangeImpact::Unknown;
                 let previous = self.directories[id as usize].to_owned();
                 self.directories.replace(id as usize, &path)?;
+                self.mark_parent_name_order_dirty(id);
                 if let Some(lookup) = &self.incremental.directory_lookup {
                     lookup.replace(id, &previous, &self.directories)?;
                 }
-                self.mark_parent_name_order_dirty(id);
             }
             return Ok(id);
         }
@@ -1018,6 +1096,7 @@ impl Index {
             }
             item.attributes |= ATTR_DELETED;
             self.incremental.deleted_count += 1;
+            self.clear_typed_name_prefix();
         }
     }
 
@@ -1113,7 +1192,7 @@ impl Index {
         entry.name_len = name.len() as u32;
         self.names.push_str(name);
         if let Some(Some(keys)) = self.name_prefixes.get_mut() {
-            keys[id] = crate::query::name_prefix_key(name);
+            keys[id] = crate::query::name_prefix_key(name, entry.attributes);
         }
         if let Some(slot) = self.name_grams.get_mut()
             && let Some(grams) = slot
@@ -1132,11 +1211,15 @@ impl Index {
         if !ids.contains(&id) {
             ids.push(id);
         }
+        self.mark_entry_name_order_dirty(id);
+        Ok(())
+    }
+
+    fn mark_entry_name_order_dirty(&mut self, id: usize) {
         self.name_order
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .mark_dirty(id);
-        Ok(())
     }
 
     /// 处理通知中的文件和目录。已有文件原位更新，新文件只追加小型增量表。
@@ -1264,6 +1347,9 @@ impl Index {
                         self.entries[id].attributes = *attributes;
                         self.entries[id].size = *size;
                         self.entries[id].modified = *modified;
+                        if previous.modified != *modified {
+                            self.mark_entry_name_order_dirty(id);
+                        }
                         metadata_only = true;
                         "metadata_only"
                     };
@@ -1455,17 +1541,32 @@ impl Index {
                             }
                             return Ok(());
                         }
+                        if let Some(id) = old
+                            && !self.entries[id].is_dir()
+                            && attributes & ATTR_DIRECTORY == 0
+                            && self.name(id) == name
+                        {
+                            let entry = &mut self.entries[id];
+                            let date_changed = entry.modified != modified;
+                            if (entry.attributes, entry.size, entry.modified)
+                                != (attributes, size, modified)
+                            {
+                                impact.mark_parent(entry.parent);
+                                entry.attributes = attributes;
+                                entry.size = size;
+                                entry.modified = modified;
+                            }
+                            if date_changed {
+                                self.mark_entry_name_order_dirty(id);
+                            }
+                            return Ok(());
+                        }
                         if let Some(id) = old {
                             let previous = self.entries[id];
                             if previous.is_dir() {
                                 self.remove_changed_entry(id, &path, impact)?;
                             } else {
-                                if (previous.attributes, previous.size, previous.modified)
-                                    != (attributes, size, modified)
-                                    || self.name(id) != name
-                                {
-                                    impact.mark_parent(previous.parent);
-                                }
+                                impact.mark_parent(previous.parent);
                                 self.invalidate_entry(id);
                             }
                         }
@@ -1475,10 +1576,17 @@ impl Index {
                             self.add_directory(parent_display, impact)?
                         };
                         if let Some(id) = old {
+                            let previous = self.entries[id];
                             self.update_entry_name(id, name)?;
                             self.entries[id].attributes = attributes;
                             self.entries[id].size = size;
                             self.entries[id].modified = modified;
+                            if (previous.attributes ^ attributes) & ATTR_DIRECTORY != 0
+                                && let Some(Some(keys)) = self.name_prefixes.get_mut()
+                            {
+                                keys[id] = crate::query::name_prefix_key(name, attributes);
+                            }
+                            self.mark_entry_name_order_dirty(id);
                             self.incremental.deleted_count -= 1;
                             if attributes & ATTR_DIRECTORY != 0 {
                                 self.stats.folders += 1;
@@ -3955,7 +4063,7 @@ mod tests {
         assert_eq!(index.name_prefix_keys().unwrap().as_ptr(), pointer);
         assert_eq!(
             index.name_prefix_keys().unwrap()[30],
-            crate::query::name_prefix_key("İ-改名.txt")
+            crate::query::name_prefix_key("İ-改名.txt", 0)
         );
         let capacity = index
             .name_prefixes
@@ -3970,7 +4078,7 @@ mod tests {
         assert!(keys.capacity() - capacity <= 256 * 1024 / 8);
         assert_eq!(
             keys.last().copied(),
-            Some(crate::query::name_prefix_key("newly-added.txt"))
+            Some(crate::query::name_prefix_key("newly-added.txt", 0))
         );
         let check = |index: &Index| {
             for limit in [1000, usize::MAX] {
@@ -4074,15 +4182,21 @@ mod tests {
     #[test]
     fn name_cache_tracks_real_refresh_but_metadata_only_keeps_base() {
         let fixture = Fixture::new();
-        fs::write(fixture.0.join("A.txt"), b"a").unwrap();
+        let file = fixture.0.join("A.txt");
+        fs::write(&file, b"a").unwrap();
         fs::write(fixture.0.join("Z.txt"), b"z").unwrap();
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
         let options = fixture.options();
         let mut index = scan(&options);
         let base = Arc::clone(&index.name_order_snapshot().unwrap().base);
-        fs::write(fixture.0.join("A.txt"), b"metadata-only").unwrap();
-        index
-            .refresh_paths(&[fixture.0.join("A.txt")], &options)
+        fs::write(&file, b"metadata-only").unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
+        index.refresh_paths(&[file], &options).unwrap();
         assert_eq!(index.name_order_stats().dirty_len, 0);
         assert!(Arc::ptr_eq(
             &base,
@@ -4115,6 +4229,8 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let child = directory.join("child.txt");
         fs::write(&child, b"old").unwrap();
+        let child_time = fs::metadata(&child).unwrap().modified().unwrap();
+        let directory_time = fs::metadata(&directory).unwrap().modified().unwrap();
         let options = fixture.options();
         let mut index = scan(&options);
         let child_id = index
@@ -4156,6 +4272,12 @@ mod tests {
         fs::write(&child, b"updated").unwrap();
         let added = directory.join("added.txt");
         fs::write(&added, b"new").unwrap();
+        File::options()
+            .write(true)
+            .open(&child)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(child_time))
+            .unwrap();
         index
             .refresh_changes(
                 &[
@@ -4180,7 +4302,21 @@ mod tests {
         assert_eq!(index.stats.files, 2);
         assert_eq!(index.entries.len(), entry_len + 1);
         assert_eq!(index.names.len(), name_len + "added.txt".len());
-        assert_eq!(index.name_order_stats().dirty_len, 1);
+        let directory_date_changed = fs::metadata(&directory)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            != directory_time
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        assert_eq!(
+            index.name_order_stats().dirty_len,
+            1 + usize::from(directory_date_changed)
+        );
         // A stronger namespace event on this same parent must still scan it.
         fs::write(directory.join("unreported.txt"), b"extra").unwrap();
         let upgraded = crate::watch::coalesce_changes([

@@ -6,6 +6,7 @@ use crate::{
     main_style,
     query::{self, SearchOptions, SearchRefreshScope, SearchResult, SortOrder},
     result_icons::ResultIcons,
+    search_category::SearchCategory,
 };
 use anyhow::{Context, Result, anyhow};
 use std::{
@@ -16,12 +17,17 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
+};
+use wanwu_search::{
+    ntfs::JournalCursor,
+    resume::{self, DurableSnapshot},
+    watch::{Change, ChangeKind},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -122,13 +128,30 @@ const HIDE: u16 = 1011;
 const CASE: u16 = 1012;
 const MATCH_PATH: u16 = 1013;
 const REGEX: u16 = 1014;
-const FILTER: u16 = 1015;
+const CATEGORY_ALL: u16 = 1015;
+const CATEGORY_APPLICATIONS: u16 = 1017;
+const CATEGORY_EXE: u16 = 1018;
+const CATEGORY_FOLDERS: u16 = 1019;
+const CATEGORY_OTHER: u16 = 1020;
+const CATEGORY_CONTROLS: [(SearchCategory, u16, &str, i32); 5] = [
+    (SearchCategory::All, CATEGORY_ALL, "全部", 58),
+    (
+        SearchCategory::Applications,
+        CATEGORY_APPLICATIONS,
+        "应用程序",
+        93,
+    ),
+    (SearchCategory::Exe, CATEGORY_EXE, "EXE", 57),
+    (SearchCategory::Folders, CATEGORY_FOLDERS, "文件夹", 76),
+    (SearchCategory::Other, CATEGORY_OTHER, "其他文件", 93),
+];
 const SEARCH_LABEL: u16 = 1102;
-const FILTER_LABEL: u16 = 1103;
+const CATEGORY_LABEL: u16 = 1103;
 const RESULTS_LABEL: u16 = 1104;
 const KEYBOARD_HINT: u16 = 1105;
 const SC_HIDE_TO_TRAY: usize = 0x1a00;
-const COMMAND_BAND: i32 = 112;
+const SC_PREFERRED_SORT: usize = 0x1a10;
+const COMMAND_BAND: i32 = 135;
 const ACTION_BAND: i32 = 50;
 const STATUS_BAND: i32 = 50;
 const MAIN_MARGIN: i32 = 20;
@@ -165,6 +188,20 @@ static WATCH_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn category_for_control(id: u16) -> Option<SearchCategory> {
+    CATEGORY_CONTROLS
+        .iter()
+        .find_map(|&(category, control, _, _)| (control == id).then_some(category))
+}
+
+fn copy_label(applications: bool) -> &'static str {
+    if applications {
+        "复制启动入口"
+    } else {
+        "复制完整路径"
+    }
 }
 
 fn default_main_size(dpi: u32, monitor: HMONITOR) -> (i32, i32) {
@@ -213,13 +250,22 @@ unsafe fn check(hwnd: HWND, value: bool) {
     }
 }
 
+type SearchOutcome = Result<
+    (
+        SearchResult,
+        SearchRefreshScope,
+        Option<Arc<crate::search_category::ApplicationIndex>>,
+    ),
+    String,
+>;
+
 enum UiEvent {
     Icons(u64, Option<ResultIcons>),
     Progress(ScanProgress),
     Indexed(Result<(), String>, f64),
     Changed(Result<WatchUpdate, String>),
     WatchFailed(String),
-    Searched(u64, u64, Result<(SearchResult, SearchRefreshScope), String>),
+    Searched(u64, u64, SearchCategory, SearchOutcome),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct IndexCounts {
@@ -251,12 +297,139 @@ struct SearchTask {
     epoch: Arc<AtomicU64>,
     text: String,
     options: SearchOptions,
+    category: SearchCategory,
     generation: u64,
 }
+fn spawn_search_worker(search_rx: Receiver<SearchTask>, event_tx: Sender<UiEvent>, target: usize) {
+    thread::spawn(move || unsafe {
+        let mut applications: Option<(Instant, Arc<crate::search_category::ApplicationIndex>)> =
+            None;
+        while let Ok(mut task) = search_rx.recv() {
+            let mut drained = 0usize;
+            while let Ok(next) = search_rx.try_recv() {
+                task = next;
+                drained += 1;
+            }
+            if task.epoch.load(Ordering::Acquire) != task.generation {
+                continue;
+            }
+            let tracing = TRACE_FILE.get().is_some();
+            if tracing {
+                trace_note(
+                    target as HWND,
+                    "search_worker_received",
+                    serde_json::json!({"generation":task.generation,"query":task.text,"category":task.category.label(),"drained_tasks":drained}),
+                );
+                trace_note(
+                    target as HWND,
+                    "search_wait_read_lock",
+                    serde_json::json!({"generation":task.generation}),
+                );
+            }
+            let read_wait = tracing.then(Instant::now);
+            let mut revision = task.revision.load(Ordering::Acquire);
+            let result = if task.category.applications() {
+                revision = task.generation;
+                let search = || -> Result<_> {
+                    let index = match &applications {
+                        Some((loaded, index)) if loaded.elapsed() < Duration::from_secs(30) => {
+                            Arc::clone(index)
+                        }
+                        _ => {
+                            let index = Arc::new(
+                                crate::search_category::ApplicationIndex::discover()
+                                    .context("无法读取 Windows 应用入口")?,
+                            );
+                            applications = Some((Instant::now(), Arc::clone(&index)));
+                            index
+                        }
+                    };
+                    if tracing {
+                        trace_note(
+                            target as HWND,
+                            "search_started",
+                            serde_json::json!({"generation":task.generation,"entries":index.entries().len(),"query":task.text,"category":task.category.label(),"read_wait_ms":0.0}),
+                        );
+                    }
+                    let (result, scope) =
+                        query::search_with_parent_scope(&index, &task.text, &task.options, LIMIT)?;
+                    Ok((result, scope, Some(index)))
+                };
+                let mut search = search;
+                search().map_err(|error| format!("搜索应用程序失败：{error:#}"))
+            } else {
+                match task.index.read() {
+                    Ok(index) => {
+                        if task.epoch.load(Ordering::Acquire) != task.generation {
+                            continue;
+                        }
+                        revision = task.revision.load(Ordering::Acquire);
+                        if TRACE_FILE.get().is_some() {
+                            trace_note(
+                                target as HWND,
+                                "search_started",
+                                serde_json::json!({"generation":task.generation,"entries":index.entries().len(),"query":task.text,"category":task.category.label(),"read_wait_ms":read_wait.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
+                            );
+                        }
+                        query::search_with_exe_scope(
+                            &index,
+                            &task.text,
+                            &task.options,
+                            task.category.exe_scope(),
+                            LIMIT,
+                        )
+                        .map(|(result, scope)| (result, scope, None))
+                        .map_err(|e| format!("搜索失败：{e:#}"))
+                    }
+                    Err(_) => Err("搜索索引锁已损坏，请重建索引。".to_owned()),
+                }
+            };
+            if task.epoch.load(Ordering::Acquire) != task.generation {
+                continue;
+            }
+            if TRACE_FILE.get().is_some() {
+                trace_note(
+                    target as HWND,
+                    "search_completed",
+                    serde_json::json!({"generation":task.generation,"succeeded":result.is_ok()}),
+                );
+            }
+            if event_tx
+                .send(UiEvent::Searched(
+                    task.generation,
+                    revision,
+                    task.category,
+                    result,
+                ))
+                .is_err()
+            {
+                break;
+            }
+            PostMessageW(target as HWND, EVENT, 0, 0);
+        }
+    });
+}
+
 struct SelectionAnchor {
     entry_id: u32,
     revision: u64,
     path: PathBuf,
+    applications: bool,
+}
+
+enum DisplayIndex<'a> {
+    Files(RwLockReadGuard<'a, Index>),
+    Applications(&'a crate::search_category::ApplicationIndex),
+}
+
+impl std::ops::Deref for DisplayIndex<'_> {
+    type Target = Index;
+    fn deref(&self) -> &Index {
+        match self {
+            Self::Files(index) => index,
+            Self::Applications(index) => index,
+        }
+    }
 }
 #[derive(Clone)]
 struct PendingPresentation {
@@ -276,6 +449,9 @@ struct App {
     index: Arc<RwLock<Index>>,
     index_revision: Arc<AtomicU64>,
     displayed_revision: u64,
+    category: SearchCategory,
+    displayed_category: SearchCategory,
+    displayed_apps: Option<Arc<crate::search_category::ApplicationIndex>>,
     ids: Arc<Vec<u32>>,
     result_accessibility: Option<crate::result_accessibility::ResultAccessibility>,
     result_icons: Option<ResultIcons>,
@@ -292,6 +468,7 @@ struct App {
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     search_tx: Sender<SearchTask>,
+    app_search_tx: Option<Sender<SearchTask>>,
     cancel: Arc<AtomicBool>,
     indexing: bool,
     had_index: bool,
@@ -315,7 +492,8 @@ struct App {
     resume_top_row: Option<usize>,
     hibernating: bool,
     index_ready: bool,
-    full_rebuild_done: Arc<AtomicBool>,
+    resume_baseline_verified: Arc<AtomicBool>,
+    startup_checkpoint: Arc<Mutex<Option<StartupCheckpoint>>>,
     selection_lost: bool,
     metadata_session: Option<wanwu_search::metadata_broker::Session>,
     scan_thread: Option<thread::JoinHandle<()>>,
@@ -325,6 +503,91 @@ struct App {
     // unresolved error readable until an actual successful settings save.
     search_settings_error: Option<String>,
     change_journal: Arc<Mutex<Option<Vec<crate::watch::Change>>>>,
+}
+
+struct StartupCheckpoint {
+    scope: String,
+    cursors: Vec<JournalCursor>,
+}
+
+fn save_startup_receipt(
+    hwnd: HWND,
+    data_dir: &std::path::Path,
+    options: &ScanOptions,
+    cursors: &[JournalCursor],
+    prepared_name_bytes: Option<u64>,
+) {
+    if cursors.is_empty() {
+        return;
+    }
+    let result = resume::save_startup_receipt(data_dir, options, cursors, prepared_name_bytes);
+    if TRACE_FILE.get().is_some() {
+        unsafe {
+            trace_note(
+                hwnd,
+                "startup_snapshot_receipt_saved",
+                serde_json::json!({
+                    "succeeded": result.is_ok(), "volumes": cursors.len(),
+                    "error": result.err().map(|error| format!("{error:#}")),
+                }),
+            );
+        }
+    }
+}
+
+fn replay_startup_snapshot(
+    snapshot: DurableSnapshot,
+    options: &ScanOptions,
+    resume_client: &resume::ResumeClient,
+    cancel: &AtomicBool,
+) -> Result<(Index, Vec<JournalCursor>, usize, Vec<PathBuf>)> {
+    anyhow::ensure!(
+        resume_client.startup_monitor_ready()?,
+        "实时文件监测尚未覆盖索引范围"
+    );
+    let rescan_roots = wanwu_search::ntfs::offline_rescan_roots(options, &snapshot.cursors)?;
+    let report = wanwu_search::metadata_broker::replay_offline(&snapshot.cursors)?;
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "索引恢复已取消");
+    let changes: Vec<_> = report
+        .changes
+        .into_iter()
+        .map(|change| Change {
+            path: PathBuf::from(change.path),
+            kind: if change.namespace {
+                ChangeKind::Namespace
+            } else {
+                ChangeKind::Modified
+            },
+        })
+        .collect();
+    let mut index = snapshot.index;
+    if !rescan_roots.is_empty() {
+        let ensure_roots_present = || {
+            for root in &rescan_roots {
+                anyhow::ensure!(root.is_dir(), "离线枚举卷不可用：{}", root.display());
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        ensure_roots_present()?;
+        index.refresh_paths(&rescan_roots, options)?;
+        ensure_roots_present()?;
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "索引恢复已取消");
+        // Replacing a volume leaves tombstones. At this unpublished boundary
+        // IDs are unobserved, so bound their accumulation across launches.
+        let live = (index.stats.files + index.stats.folders) as usize;
+        if index.entries().len().saturating_sub(live) > 4096.max(live / 16) {
+            index.compact();
+        }
+    }
+    if !changes.is_empty() {
+        index.refresh_changes(&changes, options)?;
+    }
+    anyhow::ensure!(index.stats.errors == 0, "离线文件变化未能完整读取");
+    anyhow::ensure!(
+        resume_client.startup_monitor_ready()?,
+        "回放期间实时文件监测失效"
+    );
+    Ok((index, report.cursors, changes.len(), rescan_roots))
 }
 
 pub fn run(config_dir: PathBuf) -> Result<()> {
@@ -429,6 +692,9 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             index: Arc::new(RwLock::new(Index::empty())),
             index_revision: Arc::new(AtomicU64::new(0)),
             displayed_revision: 0,
+            category: SearchCategory::All,
+            displayed_category: SearchCategory::All,
+            displayed_apps: None,
             ids: Arc::new(Vec::new()),
             result_accessibility: None,
             result_icons: None,
@@ -441,10 +707,11 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             change_timer_active: false,
             result_scope: None,
             selection: None,
-            sort: SortOrder::Name,
+            sort: SortOrder::Preferred,
             tx,
             rx,
             search_tx,
+            app_search_tx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             indexing: false,
             had_index: false,
@@ -468,7 +735,8 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             resume_top_row: None,
             hibernating: false,
             index_ready: false,
-            full_rebuild_done: Arc::new(AtomicBool::new(false)),
+            resume_baseline_verified: Arc::new(AtomicBool::new(false)),
+            startup_checkpoint: Arc::new(Mutex::new(None)),
             selection_lost: false,
             metadata_session: None,
             scan_thread: None,
@@ -515,70 +783,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             drop(state);
             return Err(anyhow!(message));
         }
-        let event_tx = (*raw).borrow().tx.clone();
-        let target = hwnd as usize;
-        thread::spawn(move || {
-            while let Ok(mut task) = search_rx.recv() {
-                let mut drained = 0usize;
-                while let Ok(next) = search_rx.try_recv() {
-                    task = next;
-                    drained += 1;
-                }
-                if task.epoch.load(Ordering::Acquire) != task.generation {
-                    continue;
-                }
-                let tracing = TRACE_FILE.get().is_some();
-                if tracing {
-                    trace_note(
-                        target as HWND,
-                        "search_worker_received",
-                        serde_json::json!({"generation":task.generation,"query":task.text,"drained_tasks":drained}),
-                    );
-                    trace_note(
-                        target as HWND,
-                        "search_wait_read_lock",
-                        serde_json::json!({"generation":task.generation}),
-                    );
-                }
-                let read_wait = tracing.then(Instant::now);
-                let mut revision = task.revision.load(Ordering::Acquire);
-                let result = match task.index.read() {
-                    Ok(index) => {
-                        if task.epoch.load(Ordering::Acquire) != task.generation {
-                            continue;
-                        }
-                        revision = task.revision.load(Ordering::Acquire);
-                        if TRACE_FILE.get().is_some() {
-                            trace_note(
-                                target as HWND,
-                                "search_started",
-                                serde_json::json!({"generation":task.generation,"entries":index.entries().len(),"query":task.text,"read_wait_ms":read_wait.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
-                            );
-                        }
-                        query::search_with_parent_scope(&index, &task.text, &task.options, LIMIT)
-                            .map_err(|e| format!("搜索失败：{e:#}"))
-                    }
-                    Err(_) => Err("搜索索引锁已损坏，请重建索引。".to_owned()),
-                };
-                if task.epoch.load(Ordering::Acquire) != task.generation {
-                    continue;
-                }
-                if TRACE_FILE.get().is_some() {
-                    trace_note(
-                        target as HWND,
-                        "search_completed",
-                        serde_json::json!({"generation":task.generation,"succeeded":result.is_ok()}),
-                    );
-                }
-                if event_tx
-                    .send(UiEvent::Searched(task.generation, revision, result))
-                    .is_err()
-                {
-                    break;
-                }
-                PostMessageW(target as HWND, EVENT, 0, 0);
-            }
-        });
+        spawn_search_worker(search_rx, (*raw).borrow().tx.clone(), hwnd as usize);
         (*raw).borrow_mut().restore_session();
         crate::supervisor::notify_host(crate::supervisor::REGISTER, hwnd as isize);
         SetTimer(hwnd, 32, 1000, None);
@@ -602,6 +807,10 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             );
             UpdateWindow(hwnd);
             SetFocus(GetDlgItem(hwnd, QUERY as i32));
+            let mut state = (*raw).borrow_mut();
+            if state.category.applications() {
+                state.queue_search();
+            }
         }
         if command == 2 {
             (*raw).borrow_mut().show_settings();
@@ -755,22 +964,50 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             if let Some(worker) = state.scan_thread.take() {
                 let _ = worker.join();
             }
-            let prepared_name_bytes = if state.hibernating && state.had_index {
-                // A finishing query can still hold a read lock. In that case
-                // keep the normal shutdown snapshot instead of waiting for it.
-                state
-                    .index
-                    .try_write()
-                    .ok()
-                    .and_then(|mut index| index.prepare_hibernation().ok())
-            } else {
-                None
-            };
+            let options = state.scan_options();
+            let scope = resume::scope_key(&options).ok();
+            let startup_cursors = state
+                .startup_checkpoint
+                .lock()
+                .ok()
+                .and_then(|checkpoint| {
+                    let checkpoint = checkpoint.as_ref()?;
+                    // Settings can change before this worker stops. A saved
+                    // index can only be rebound to its published scope.
+                    (scope.as_ref() == Some(&checkpoint.scope)).then(|| checkpoint.cursors.clone())
+                })
+                .unwrap_or_default();
+            let prepared_name_bytes =
+                if state.had_index && (state.hibernating || !startup_cursors.is_empty()) {
+                    // A finishing query can still hold a read lock. In that case
+                    // keep the normal shutdown snapshot instead of waiting for it.
+                    state
+                        .index
+                        .try_write()
+                        .ok()
+                        .and_then(|mut index| index.prepare_hibernation().ok())
+                } else {
+                    None
+                };
             if state.had_index
                 && let Ok(index) = state.index.read()
             {
-                if let Err(e) = index.save(&state.config_dir.join("index.db")) {
-                    failure = Some(e.context("退出时无法保存索引"));
+                match index.save(&state.config_dir.join("index.db")) {
+                    Ok(())
+                        if state.index_ready
+                            && state.watch_error.is_none()
+                            && index.stats.errors == 0 =>
+                    {
+                        save_startup_receipt(
+                            hwnd,
+                            &state.config_dir,
+                            &options,
+                            &startup_cursors,
+                            prepared_name_bytes,
+                        );
+                    }
+                    Ok(()) => {}
+                    Err(e) => failure = Some(e.context("退出时无法保存索引")),
                 }
                 if let Err(e) = crate::index_diagnostics::save_snapshot(
                     &state.config_dir,
@@ -794,7 +1031,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                         crate::supervisor::read_session(&state.config_dir).unwrap_or_default(),
                     )
                     .unwrap_or_default(),
-                    state.full_rebuild_done.load(Ordering::Acquire),
+                    state.resume_baseline_verified.load(Ordering::Acquire),
                     prepared_name_bytes,
                 )
             {
@@ -927,11 +1164,30 @@ impl App {
                 0,
                 wide("输入文件名、小鹤双拼、首字母或搜索表达式").as_ptr() as isize,
             );
+            self.child(self.hwnd, "STATIC", "搜索分类", 0, CATEGORY_LABEL);
+            for (_, id, label, _) in CATEGORY_CONTROLS {
+                let group = if id == CATEGORY_ALL {
+                    WS_GROUP | WS_TABSTOP
+                } else {
+                    0
+                };
+                let button = self.child(
+                    self.hwnd,
+                    "BUTTON",
+                    label,
+                    group | BS_AUTORADIOBUTTON as u32 | BS_PUSHLIKE as u32,
+                    id,
+                );
+                if button.is_null() {
+                    return Err(anyhow!("无法创建“{label}”分类控件"));
+                }
+            }
+            self.select_category(self.category, false);
             self.child(
                 self.hwnd,
                 "BUTTON",
                 "搜索",
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
+                WS_GROUP | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 SEARCH,
             );
             self.child(
@@ -948,18 +1204,6 @@ impl App {
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 SETTINGS,
             );
-            self.child(self.hwnd, "STATIC", "结果类型", 0, FILTER_LABEL);
-            let filter = self.child(
-                self.hwnd,
-                "COMBOBOX",
-                "结果类型",
-                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-                FILTER,
-            );
-            for label in ["全部", "仅文件", "仅目录"] {
-                SendMessageW(filter, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
-            }
-            SendMessageW(filter, CB_SETCURSEL, 0, 0);
             for (id, label, value) in [
                 (CASE, "区分大小写", self.config.case_sensitive),
                 (MATCH_PATH, "匹配完整路径", self.config.match_path),
@@ -1005,8 +1249,10 @@ impl App {
                 (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES) as isize,
             );
             self.result_colors(list);
-            for (i, label) in ["名称", "所在目录", "大小", "修改时间（UTC）"]
-                .iter()
+            let [location, details] =
+                header_accessibility::column_labels(self.category.applications());
+            for (i, label) in ["名称", location, details, "修改时间（UTC）"]
+                .into_iter()
                 .enumerate()
             {
                 let mut label = wide(label);
@@ -1058,7 +1304,7 @@ impl App {
             for (id, label) in [
                 (OPEN, "打开"),
                 (FOLDER, "打开所在目录"),
-                (COPY, "复制完整路径"),
+                (COPY, copy_label(self.category.applications())),
                 (EXIT, "退出"),
             ] {
                 self.child(
@@ -1073,6 +1319,12 @@ impl App {
             self.child(self.hwnd, "STATIC", "Ctrl+F 搜索", SS_RIGHT, KEYBOARD_HINT);
             let system_menu = GetSystemMenu(self.hwnd, 0);
             AppendMenuW(system_menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(
+                system_menu,
+                MF_STRING,
+                SC_PREFERRED_SORT,
+                wide("恢复常用排序(&R)").as_ptr(),
+            );
             AppendMenuW(
                 system_menu,
                 MF_STRING,
@@ -1133,22 +1385,68 @@ impl App {
         }
     }
 
-    unsafe fn sort_by_column(&mut self, column: usize) {
+    unsafe fn update_category_labels(&self, applications: bool) -> Result<()> {
         unsafe {
-            if column >= 4 || self.exiting || IsWindow(self.hwnd) == 0 {
+            let list = GetDlgItem(self.hwnd, RESULTS as i32);
+            for (offset, label) in header_accessibility::column_labels(applications)
+                .into_iter()
+                .enumerate()
+            {
+                let mut text = wide(label);
+                let column = LVCOLUMNW {
+                    mask: LVCF_TEXT,
+                    pszText: text.as_mut_ptr(),
+                    ..zeroed()
+                };
+                if SendMessageW(
+                    list,
+                    LVM_SETCOLUMNW,
+                    offset + 1,
+                    (&column as *const LVCOLUMNW) as isize,
+                ) == 0
+                {
+                    return Err(anyhow!("无法更新“{label}”列标题"));
+                }
+            }
+            set_text(GetDlgItem(self.hwnd, COPY as i32), copy_label(applications));
+            let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+            header_accessibility::notify_column_labels_changed(header);
+        }
+        Ok(())
+    }
+
+    fn sort_column(sort: SortOrder) -> usize {
+        match sort {
+            SortOrder::Name | SortOrder::Preferred => 0,
+            SortOrder::Path => 1,
+            SortOrder::Size => 2,
+            SortOrder::Modified => 3,
+        }
+    }
+
+    unsafe fn sort_by_column(&mut self, column: usize) {
+        let sort = match column {
+            0 => SortOrder::Name,
+            1 => SortOrder::Path,
+            2 => SortOrder::Size,
+            3 => SortOrder::Modified,
+            _ => return,
+        };
+        unsafe { self.apply_sort(sort) };
+    }
+
+    unsafe fn apply_sort(&mut self, sort: SortOrder) {
+        unsafe {
+            if self.exiting || IsWindow(self.hwnd) == 0 {
                 return;
             }
             if windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.hwnd) == 0 {
                 self.notice("请先关闭当前弹窗，再更改结果排序。".into());
                 return;
             }
+            let column = Self::sort_column(sort);
             if let Err(error) = self.update_sort_presentation(column) {
-                let previous = match self.sort {
-                    SortOrder::Name => 0,
-                    SortOrder::Path => 1,
-                    SortOrder::Size => 2,
-                    SortOrder::Modified => 3,
-                };
+                let previous = Self::sort_column(self.sort);
                 let restoration = self.update_sort_presentation(previous);
                 let detail = restoration
                     .err()
@@ -1157,16 +1455,11 @@ impl App {
                 self.notice(format!("无法更改列排序：{error:#}{detail}"));
                 return;
             }
-            self.sort = match column {
-                1 => SortOrder::Path,
-                2 => SortOrder::Size,
-                3 => SortOrder::Modified,
-                _ => SortOrder::Name,
-            };
+            self.sort = sort;
             trace_note(
                 self.hwnd,
                 "sort_intent_applied",
-                serde_json::json!({"column":column}),
+                serde_json::json!({"column":column,"order":sort}),
             );
             self.queue_search();
         }
@@ -1257,12 +1550,16 @@ impl App {
             move_to(REBUILD, buttons + p(106), p(16), p(110), p(38));
             move_to(SETTINGS, buttons + p(226), p(16), p(78), p(38));
 
-            move_to(FILTER_LABEL, margin, p(75), p(69), p(23));
-            move_to(FILTER, p(91), p(68), p(154), p(210));
-            move_to(CASE, p(270), p(68), p(119), p(31));
-            move_to(MATCH_PATH, p(402), p(68), p(137), p(31));
-            move_to(REGEX, p(552), p(68), p(122), p(31));
-            move_to(HELP, width - p(83), p(68), p(63), p(31));
+            move_to(CATEGORY_LABEL, margin, p(69), p(70), p(23));
+            let mut category_left = 95;
+            for (_, id, _, category_width) in CATEGORY_CONTROLS {
+                move_to(id, p(category_left), p(62), p(category_width), p(31));
+                category_left += category_width + 6;
+            }
+            move_to(CASE, margin, p(99), p(119), p(28));
+            move_to(MATCH_PATH, p(149), p(99), p(137), p(28));
+            move_to(REGEX, p(296), p(99), p(122), p(28));
+            move_to(HELP, width - p(83), p(98), p(63), p(29));
 
             move_to(
                 RESULTS_LABEL,
@@ -1414,6 +1711,9 @@ impl App {
         let index = status.counts.map_or_else(
             || "索引状态正在更新".to_owned(),
             |counts| {
+                if self.displayed_category.applications() {
+                    return format!("应用入口 {} 项", counts.entries);
+                }
                 format!(
                     "索引 {} 项 · 累计读取失败 {} 次",
                     counts.entries, counts.errors
@@ -1450,10 +1750,15 @@ impl App {
             let r = placement.rcNormalPosition;
             crate::supervisor::UiSession {
                 query: text(GetDlgItem(self.hwnd, QUERY as i32)),
-                filter: SendMessageW(GetDlgItem(self.hwnd, FILTER as i32), CB_GETCURSEL, 0, 0)
-                    .clamp(0, 2) as usize,
+                filter: if self.category == SearchCategory::Folders {
+                    2
+                } else {
+                    0
+                },
+                category: Some(self.category),
                 sort: match self.sort {
-                    SortOrder::Name => 0,
+                    SortOrder::Preferred => 0,
+                    SortOrder::Name => 4,
                     SortOrder::Path => 1,
                     SortOrder::Size => 2,
                     SortOrder::Modified => 3,
@@ -1476,24 +1781,27 @@ impl App {
         if let Some(session) = crate::supervisor::read_session(&self.config_dir) {
             unsafe {
                 set_text(GetDlgItem(self.hwnd, QUERY as i32), &session.query);
-                SendMessageW(
-                    GetDlgItem(self.hwnd, FILTER as i32),
-                    CB_SETCURSEL,
-                    session.filter.min(2),
-                    0,
-                );
+                let category = session.category.unwrap_or(if session.filter == 2 {
+                    SearchCategory::Folders
+                } else {
+                    SearchCategory::All
+                });
+                self.select_category(category, false);
+                self.displayed_category = category;
                 self.sort = match session.sort {
                     1 => SortOrder::Path,
                     2 => SortOrder::Size,
                     3 => SortOrder::Modified,
-                    _ => SortOrder::Name,
+                    4 => SortOrder::Name,
+                    _ => SortOrder::Preferred,
                 };
-                let _ = self.update_sort_presentation(session.sort.min(3));
+                let _ = self.update_sort_presentation(Self::sort_column(self.sort));
                 self.resume_top_row = Some(session.top_row);
                 self.selection = session.selected_path_utf16.map(|p| SelectionAnchor {
                     entry_id: u32::MAX,
                     revision: u64::MAX,
                     path: PathBuf::from(std::ffi::OsString::from_wide(&p)),
+                    applications: category.applications(),
                 });
                 if session.rect[2] > 300 && session.rect[3] > 200 {
                     let [x, y, width, height] = session.rect;
@@ -1551,7 +1859,8 @@ impl App {
         self.metadata_session.take();
         self.indexing = true;
         self.index_ready = false;
-        self.full_rebuild_done.store(false, Ordering::Release);
+        self.resume_baseline_verified
+            .store(false, Ordering::Release);
         crate::supervisor::notify_host(crate::supervisor::WORKER_STATE, 2);
         self.cancel = Arc::new(AtomicBool::new(false));
         let directory_index_mode = std::env::args().any(|arg| arg == "--directory-index-mode");
@@ -1582,7 +1891,9 @@ impl App {
         let revision = self.index_revision.clone();
         let journal = self.change_journal.clone();
         let resume_client = self.resume_client.clone();
-        let full_rebuild_done = self.full_rebuild_done.clone();
+        let resume_baseline_verified = self.resume_baseline_verified.clone();
+        let startup_checkpoint = self.startup_checkpoint.clone();
+        let watch_changes = self.config.watch_changes;
         self.scan_thread = Some(thread::spawn(move || {
             let post = |event| {
                 if tx.send(event).is_ok() {
@@ -1601,12 +1912,37 @@ impl App {
                 Ok(None)
             };
             let handoff_ms = handoff_clock.map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
+            let can_load_durable = load && watch_changes && !directory_index_mode;
+            let load_durable = || {
+                let clock = tracing.then(Instant::now);
+                let result = resume::load_startup_snapshot(&data_dir, &options);
+                if let Some(clock) = clock {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_index_durable_load",
+                            serde_json::json!({
+                                "elapsed_ms": clock.elapsed().as_secs_f64() * 1000.0,
+                                "outcome": match &result { Ok(Some(_)) => "validated", Ok(None) => "unavailable", Err(_) => "rejected" },
+                                "error": result.as_ref().err().map(|error| format!("{error:#}")),
+                            }),
+                        );
+                    }
+                }
+                result.ok().flatten()
+            };
+            let handoff_loaded = matches!(&snapshot, Ok(Some(_)));
+            let durable = if can_load_durable && !handoff_loaded {
+                load_durable()
+            } else {
+                None
+            };
             let watch_clock = tracing.then(Instant::now);
             // Disk parsing can run while the watcher and protected metadata
             // helper start. Replay and fallback still need both set up first.
-            if watch_started.recv().is_err() {
+            let Ok(watch_available) = watch_started.recv() else {
                 return;
-            }
+            };
             if let Some(clock) = watch_clock {
                 unsafe {
                     trace_note(
@@ -1616,9 +1952,14 @@ impl App {
                     );
                 }
             }
-            let resumed = if load {
+            let mut resumed = if load {
                 let handoff = snapshot.and_then(|snapshot| match snapshot {
-                    Some(snapshot) => resume_client.confirm_loaded_snapshot(snapshot),
+                    Some(snapshot) => {
+                        let cursors = snapshot.startup_cursors.clone();
+                        resume_client
+                            .confirm_loaded_snapshot(snapshot)
+                            .map(|index| index.map(|index| (index, cursors)))
+                    }
                     None => Ok(None),
                 });
                 if let Some(elapsed_ms) = handoff_ms {
@@ -1638,11 +1979,16 @@ impl App {
                 match handoff {
                     Ok(index) => index,
                     Err(error) => {
+                        let next = if can_load_durable {
+                            "正在核对持久索引"
+                        } else {
+                            "正在重新建立索引"
+                        };
                         progress(ScanProgress {
                             files: 0,
                             folders: 0,
                             errors: 0,
-                            current: format!("休眠快照未通过校验，正在重新建立索引：{error:#}"),
+                            current: format!("休眠快照未通过校验，{next}：{error:#}"),
                         });
                         None
                     }
@@ -1650,190 +1996,272 @@ impl App {
             } else {
                 None
             };
-            let from_full_build = resumed.is_none();
+            let durable = if can_load_durable && handoff_loaded && resumed.is_none() {
+                // Host eligibility can change while attaching the watcher. A
+                // rejected handoff does not invalidate the separate USN proof.
+                load_durable()
+            } else {
+                durable
+            };
+            let mut durable_recovered = false;
+            if let Some(durable) = durable {
+                let clock = tracing.then(Instant::now);
+                let recovery = if watch_available {
+                    replay_startup_snapshot(durable, &options, &resume_client, &cancel)
+                } else {
+                    Err(anyhow!("实时文件监测或元数据辅助进程不可用"))
+                };
+                if let Some(clock) = clock {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_index_durable_replay",
+                            serde_json::json!({
+                                "elapsed_ms": clock.elapsed().as_secs_f64() * 1000.0,
+                                "outcome": if recovery.is_ok() { "validated" } else { "rejected" },
+                                "count": recovery.as_ref().ok().map(|value| value.2),
+                                "enumerated_roots": recovery.as_ref().ok().map(|value| &value.3),
+                                "error": recovery.as_ref().err().map(|error| format!("{error:#}")),
+                            }),
+                        );
+                    }
+                }
+                if let Ok((index, cursors, _, _)) = recovery {
+                    resumed = Some((index, cursors));
+                    durable_recovered = true;
+                }
+            }
+            let mut from_full_build = resumed.is_none();
             let result = if let Some(index) = resumed {
                 Ok(index)
             } else if directory_index_mode {
-                engine::build(&options, &cancel, &progress)
+                engine::build(&options, &cancel, &progress).map(|index| (index, Vec::new()))
             } else {
                 wanwu_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
             };
-            let result = result
-                .and_then(|mut index| {
-                    let (initial_phase, tail_phase) = if from_full_build {
-                        ("before_save", "after_save")
-                    } else {
-                        ("before_publish", "publish_tail")
-                    };
-                    let replay = |index: &mut Index,
-                                  paths: &[crate::watch::Change],
-                                  phase: &str|
-                     -> anyhow::Result<()> {
-                        if tracing {
-                            unsafe {
-                                trace_note(
-                                    target as HWND,
-                                    "initial_journal_replay_begin",
-                                    serde_json::json!({"phase":phase,"count":paths.len()}),
-                                );
-                            }
-                        }
-                        let replay_clock = tracing.then(Instant::now);
-                        let refreshed = index.refresh_changes(paths, &options);
-                        if tracing {
-                            unsafe {
-                                trace_note(
-                                    target as HWND,
-                                    "initial_journal_replay_end",
-                                    serde_json::json!({"phase":phase,"count":paths.len(),"elapsed_ms":replay_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":refreshed.is_ok()}),
-                                );
-                            }
-                        }
-                        let error = refreshed.as_ref().err().map(|e| format!("{e:#}"));
-                        crate::index_diagnostics::save_snapshot(
-                            &data_dir,
-                            index,
-                            "gui-initial-replay",
-                            paths,
-                            error.as_deref(),
-                        )?;
-                        refreshed
-                    };
-                    let journal_wait = tracing.then(Instant::now);
-                    let mut changes = journal.lock().map_err(|_| anyhow!("索引变化队列不可用"))?;
-                    let journal_wait_ms = journal_wait
-                        .map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
-                    let held_clock = tracing.then(Instant::now);
-                    // Keep Some(empty) so the collector can keep handing off
-                    // notifications while replay and disk I/O run below.
-                    let paths = changes.as_mut().map(std::mem::take);
-                    let collecting = changes.is_some();
-                    drop(changes);
+            let publish = |(mut index, cursors): (Index, Vec<JournalCursor>),
+                           from_full_build: bool,
+                           durable_recovered: bool| {
+                let checkpoint = if cursors.is_empty() {
+                    None
+                } else {
+                    Some(resume::scope_key(&options)?)
+                };
+                let (initial_phase, tail_phase) = if from_full_build {
+                    ("before_save", "after_save")
+                } else {
+                    ("before_publish", "publish_tail")
+                };
+                let replay = |index: &mut Index,
+                              paths: &[crate::watch::Change],
+                              phase: &str|
+                 -> anyhow::Result<()> {
+                    anyhow::ensure!(
+                        !durable_recovered
+                            || paths.iter().all(|change| change.kind != ChangeKind::Rescan),
+                        "启动回放遇到实时监测重扫请求"
+                    );
                     if tracing {
                         unsafe {
                             trace_note(
                                 target as HWND,
-                                "initial_journal_drained",
-                                serde_json::json!({"phase":initial_phase,"count":paths.as_ref().map_or(0,Vec::len),"collecting":collecting,"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
+                                "initial_journal_replay_begin",
+                                serde_json::json!({"phase":phase,"count":paths.len()}),
                             );
                         }
                     }
-                    if let Some(paths) = paths {
-                        replay(&mut index, &paths, initial_phase)?;
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(anyhow!("索引建立已取消"));
-                    }
-                    if from_full_build {
-                        if tracing {
-                            unsafe {
-                                trace_note(
-                                    target as HWND,
-                                    "initial_index_save_begin",
-                                    serde_json::json!({"entries":index.entries().len(),"files":index.stats.files,"folders":index.stats.folders,"errors":index.stats.errors}),
-                                );
-                            }
-                        }
-                        let save_clock = tracing.then(Instant::now);
-                        let saved = (|| -> anyhow::Result<()> {
-                            let _ = std::fs::remove_file(&metadata);
-                            index.save(&path)?;
-                            std::fs::write(&metadata, &key)?;
-                            Ok(())
-                        })();
-                        if tracing {
-                            unsafe {
-                                trace_note(
-                                    target as HWND,
-                                    "initial_index_save_end",
-                                    serde_json::json!({"elapsed_ms":save_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":saved.is_ok()}),
-                                );
-                            }
-                        }
-                        saved?;
-                    } else if tracing {
+                    let replay_clock = tracing.then(Instant::now);
+                    let refreshed = index.refresh_changes(paths, &options);
+                    if tracing {
                         unsafe {
                             trace_note(
                                 target as HWND,
-                                "initial_index_save_deferred",
-                                serde_json::json!({"reason":"validated_handoff","entries":index.entries().len()}),
+                                "initial_journal_replay_end",
+                                serde_json::json!({"phase":phase,"count":paths.len(),"elapsed_ms":replay_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":refreshed.is_ok()}),
                             );
                         }
                     }
-                    // A validated handoff already has a durable snapshot. Its
-                    // receipt was consumed at Hello, so a crash before the next
-                    // save/commit requires a fresh build. In either branch,
-                    // drain late changes into memory before publishing; they
-                    // enter the next snapshot on normal exit or hibernation.
-                    let mut replay_round = 0u64;
-                    loop {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(anyhow!("索引建立已取消"));
+                    let error = refreshed.as_ref().err().map(|e| format!("{e:#}"));
+                    crate::index_diagnostics::save_snapshot(
+                        &data_dir,
+                        index,
+                        "gui-initial-replay",
+                        paths,
+                        error.as_deref(),
+                    )?;
+                    refreshed?;
+                    anyhow::ensure!(
+                        !durable_recovered || index.stats.errors == 0,
+                        "启动回放期间的实时变动未能完整读取"
+                    );
+                    Ok(())
+                };
+                let journal_wait = tracing.then(Instant::now);
+                let mut changes = journal.lock().map_err(|_| anyhow!("索引变化队列不可用"))?;
+                let journal_wait_ms =
+                    journal_wait.map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
+                let held_clock = tracing.then(Instant::now);
+                // Keep Some(empty) so the collector can keep handing off
+                // notifications while replay and disk I/O run below.
+                let paths = changes.as_mut().map(std::mem::take);
+                let collecting = changes.is_some();
+                drop(changes);
+                if tracing {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_journal_drained",
+                            serde_json::json!({"phase":initial_phase,"count":paths.as_ref().map_or(0,Vec::len),"collecting":collecting,"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0)}),
+                        );
+                    }
+                }
+                if let Some(paths) = paths {
+                    replay(&mut index, &paths, initial_phase)?;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(anyhow!("索引建立已取消"));
+                }
+                if from_full_build {
+                    if tracing {
+                        unsafe {
+                            trace_note(
+                                target as HWND,
+                                "initial_index_save_begin",
+                                serde_json::json!({"entries":index.entries().len(),"files":index.stats.files,"folders":index.stats.folders,"errors":index.stats.errors}),
+                            );
                         }
-                        // Do not hold journal while waiting for readers of an
-                        // older cached index. The callback releases journal
-                        // before acquiring shared.write, so this is not an
-                        // inversion of a simultaneously-held lock pair.
-                        let publish_wait = tracing.then(Instant::now);
-                        let mut current = shared.write().map_err(|_| anyhow!("索引发布锁不可用"))?;
-                        let publish_wait_ms = publish_wait
-                            .map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
-                        let journal_wait = tracing.then(Instant::now);
-                        let mut changes = journal.lock().map_err(|_| anyhow!("索引变化队列不可用"))?;
-                        let journal_wait_ms = journal_wait
-                            .map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
-                        let held_clock = tracing.then(Instant::now);
-                        let paths = changes.as_mut().map(std::mem::take);
-                        if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
-                            drop(changes);
-                            drop(current);
-                            if tracing {
-                                unsafe {
-                                    trace_note(
-                                        target as HWND,
-                                        "initial_journal_drained",
-                                        serde_json::json!({"phase":tail_phase,"round":replay_round,"count":paths.len(),"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
-                                    );
-                                }
-                            }
-                            replay(&mut index, &paths, tail_phase)?;
-                            replay_round = replay_round.wrapping_add(1);
-                            continue;
+                    }
+                    let save_clock = tracing.then(Instant::now);
+                    let saved = (|| -> anyhow::Result<()> {
+                        let _ = std::fs::remove_file(&metadata);
+                        index.save(&path)?;
+                        std::fs::write(&metadata, &key)?;
+                        if index.stats.errors == 0 {
+                            save_startup_receipt(
+                                target as HWND,
+                                &data_dir,
+                                &options,
+                                &cursors,
+                                None,
+                            );
                         }
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(anyhow!("索引建立已取消"));
+                        Ok(())
+                    })();
+                    if tracing {
+                        unsafe {
+                            trace_note(
+                                target as HWND,
+                                "initial_index_save_end",
+                                serde_json::json!({"elapsed_ms":save_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":saved.is_ok()}),
+                            );
                         }
-                        let published_revision = revision
-                            .fetch_add(1, Ordering::AcqRel)
-                            .wrapping_add(1);
-                        let previous = std::mem::replace(&mut *current, index);
-                        *changes = None;
+                    }
+                    saved?;
+                } else if tracing {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_index_save_deferred",
+                            serde_json::json!({"reason":"validated_handoff","entries":index.entries().len()}),
+                        );
+                    }
+                }
+                // Drain notifications that arrived during restore/build.
+                // The current snapshot is published only after replay.
+                let mut replay_round = 0u64;
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(anyhow!("索引建立已取消"));
+                    }
+                    // Do not hold journal while waiting for readers of an
+                    // older cached index. The callback releases journal
+                    // before acquiring shared.write, so this is not an
+                    // inversion of a simultaneously-held lock pair.
+                    let publish_wait = tracing.then(Instant::now);
+                    let mut current = shared.write().map_err(|_| anyhow!("索引发布锁不可用"))?;
+                    let publish_wait_ms =
+                        publish_wait.map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
+                    let journal_wait = tracing.then(Instant::now);
+                    let mut changes = journal.lock().map_err(|_| anyhow!("索引变化队列不可用"))?;
+                    let journal_wait_ms =
+                        journal_wait.map(|clock| clock.elapsed().as_secs_f64() * 1000.0);
+                    let held_clock = tracing.then(Instant::now);
+                    let paths = changes.as_mut().map(std::mem::take);
+                    if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
                         drop(changes);
                         drop(current);
                         if tracing {
                             unsafe {
                                 trace_note(
                                     target as HWND,
-                                    "initial_index_published",
-                                    serde_json::json!({"revision":published_revision,"replay_rounds":replay_round,"journal_wait_ms":journal_wait_ms,"journal_held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
+                                    "initial_journal_drained",
+                                    serde_json::json!({"phase":tail_phase,"round":replay_round,"count":paths.len(),"wait_ms":journal_wait_ms,"held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
                                 );
                             }
                         }
-                        // Freeing a large old Index is also outside both
-                        // locks, so the collector can resume immediately.
-                        drop(previous);
-                        break;
+                        replay(&mut index, &paths, tail_phase)?;
+                        replay_round = replay_round.wrapping_add(1);
+                        continue;
                     }
-                    Ok(())
-                })
-                .map_err(|e| format!("建立索引失败：{e:#}"));
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(anyhow!("索引建立已取消"));
+                    }
+                    let published_revision =
+                        revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                    let previous = std::mem::replace(&mut *current, index);
+                    *startup_checkpoint.lock().unwrap_or_else(|e| e.into_inner()) =
+                        checkpoint.map(|scope| StartupCheckpoint { scope, cursors });
+                    *changes = None;
+                    drop(changes);
+                    drop(current);
+                    if tracing {
+                        unsafe {
+                            trace_note(
+                                target as HWND,
+                                "initial_index_published",
+                                serde_json::json!({"revision":published_revision,"replay_rounds":replay_round,"journal_wait_ms":journal_wait_ms,"journal_held_ms":held_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"shared_wait_ms":publish_wait_ms}),
+                            );
+                        }
+                    }
+                    // Freeing a large old Index is also outside both
+                    // locks, so the collector can resume immediately.
+                    drop(previous);
+                    break;
+                }
+                Ok(())
+            };
+            let mut result =
+                result.and_then(|index| publish(index, from_full_build, durable_recovered));
+            if durable_recovered
+                && !cancel.load(Ordering::Acquire)
+                && let Err(error) = &result
+            {
+                if tracing {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "initial_index_durable_publish",
+                            serde_json::json!({
+                                "outcome": "rejected", "error": format!("{error:#}"),
+                            }),
+                        );
+                    }
+                }
+                from_full_build = true;
+                durable_recovered = false;
+                result =
+                    wanwu_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
+                        .and_then(|index| publish(index, true, false));
+            }
+            let result = result.map_err(|e| format!("建立索引失败：{e:#}"));
             if result.is_err()
                 && let Ok(mut changes) = journal.lock()
             {
                 *changes = None;
             }
             if result.is_ok() {
-                full_rebuild_done.store(from_full_build, Ordering::Release);
+                resume_baseline_verified
+                    .store(from_full_build || durable_recovered, Ordering::Release);
             }
             post(UiEvent::Indexed(result, started.elapsed().as_secs_f64()));
         }));
@@ -1848,7 +2276,7 @@ impl App {
                 );
             }
         }
-        let _ = watch_ready.send(());
+        let _ = watch_ready.send(self.remote_watcher.is_some() && self.watch_error.is_none());
     }
     unsafe fn queue_search(&mut self) {
         self.pending_presentation = None;
@@ -1873,28 +2301,48 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
         self.search_epoch.store(self.generation, Ordering::Release);
         self.search_dirty = true;
-        if !self.had_index || !unsafe { self.can_search() } {
+        let category_changed = self.displayed_category != self.category;
+        if category_changed {
+            if self.displayed_category.applications() != self.category.applications() {
+                self.selection = None;
+            } else if !self.ids.is_empty() {
+                unsafe { self.capture_selection() };
+            }
+            self.displayed_category = self.category;
+            self.displayed_apps = None;
+            self.result_status = None;
+            self.deferred_index_counts = None;
+            self.ids = Arc::new(Vec::new());
+            if let Some(accessibility) = &self.result_accessibility {
+                accessibility.publish(self.ids.clone(), self.displayed_revision, None);
+            }
+            unsafe {
+                SendMessageW(
+                    GetDlgItem(self.hwnd, RESULTS as i32),
+                    LVM_SETITEMCOUNT,
+                    0,
+                    0,
+                );
+                self.notice(format!("正在搜索{}…", self.category.label()));
+            }
+        }
+        if (!self.had_index && !self.category.applications()) || !unsafe { self.can_search() } {
             return;
         }
-        unsafe {
-            self.capture_selection();
+        if !category_changed && !self.ids.is_empty() {
+            unsafe {
+                self.capture_selection();
+            }
         }
         self.search_dirty = false;
-        let filter =
-            unsafe { SendMessageW(GetDlgItem(self.hwnd, FILTER as i32), CB_GETCURSEL, 0, 0) };
         let options = SearchOptions {
             case_sensitive: self.config.case_sensitive,
             match_path: self.config.match_path,
             regex: self.config.regex,
             phonetic: self.config.chinese_phonetic,
-            files_only: filter == 1,
-            folders_only: filter == 2,
-            sort: match self.sort {
-                SortOrder::Name => SortOrder::Name,
-                SortOrder::Path => SortOrder::Path,
-                SortOrder::Size => SortOrder::Size,
-                SortOrder::Modified => SortOrder::Modified,
-            },
+            files_only: false,
+            folders_only: self.category == SearchCategory::Folders,
+            sort: self.sort,
         };
         let task = SearchTask {
             index: self.index.clone(),
@@ -1902,6 +2350,7 @@ impl App {
             epoch: self.search_epoch.clone(),
             text: unsafe { text(GetDlgItem(self.hwnd, QUERY as i32)) },
             options,
+            category: self.category,
             generation: self.generation,
         };
         if let Some(clock) = queue_clock {
@@ -1909,11 +2358,20 @@ impl App {
                 trace_note(
                     self.hwnd,
                     "search_queued",
-                    serde_json::json!({"generation":task.generation,"query":task.text,"queue_work_ms":clock.elapsed().as_secs_f64()*1000.0}),
+                    serde_json::json!({"generation":task.generation,"query":task.text,"category":task.category.label(),"queue_work_ms":clock.elapsed().as_secs_f64()*1000.0}),
                 );
             }
         }
-        if self.search_tx.send(task).is_err() {
+        let sender = if self.category.applications() {
+            self.app_search_tx.get_or_insert_with(|| {
+                let (sender, receiver) = mpsc::channel();
+                spawn_search_worker(receiver, self.tx.clone(), self.hwnd as usize);
+                sender
+            })
+        } else {
+            &self.search_tx
+        };
+        if sender.send(task).is_err() {
             unsafe {
                 self.notice("搜索线程已停止，请退出后重新启动。".into());
             }
@@ -1937,6 +2395,9 @@ impl App {
         }
     }
     unsafe fn schedule_refresh(&mut self) {
+        if self.category.applications() {
+            return;
+        }
         self.search_dirty = true;
         if !unsafe { self.can_search() } {
             return;
@@ -1948,15 +2409,26 @@ impl App {
             }
         }
     }
+    fn displayed_index(&self) -> Option<DisplayIndex<'_>> {
+        if let Some(index) = &self.displayed_apps {
+            return Some(DisplayIndex::Applications(index));
+        }
+        let index = self.index.try_read().ok()?;
+        (self.displayed_revision == self.index_revision.load(Ordering::Acquire))
+            .then_some(DisplayIndex::Files(index))
+    }
+
     unsafe fn capture_selection(&mut self) {
-        if self.displayed_revision != self.index_revision.load(Ordering::Acquire) {
+        if self.displayed_apps.is_none()
+            && self.displayed_revision != self.index_revision.load(Ordering::Acquire)
+        {
             return;
         }
-        let Some(entry_id) = (unsafe { self.selected() }) else {
+        let Some(entry_id) = (unsafe { self.selected_displayed() }) else {
             self.selection = None;
             return;
         };
-        let Ok(index) = self.index.try_read() else {
+        let Some(index) = self.displayed_index() else {
             return;
         };
         if index
@@ -1964,14 +2436,19 @@ impl App {
             .get(entry_id)
             .is_none_or(|entry| entry.attributes & 0x80000000 != 0)
         {
+            drop(index);
             self.selection = None;
             return;
         }
-        self.selection = Some(SelectionAnchor {
+        let applications = self.displayed_category.applications();
+        let anchor = SelectionAnchor {
             entry_id: entry_id as u32,
             revision: self.displayed_revision,
-            path: index.full_path(entry_id),
-        });
+            path: crate::search_category::target(&index, entry_id, applications),
+            applications,
+        };
+        drop(index);
+        self.selection = Some(anchor);
     }
     unsafe fn restore_selection(&mut self) {
         let Some(anchor) = self.selection.as_ref() else {
@@ -1980,21 +2457,21 @@ impl App {
         let _operation = crate::supervisor::track_operation(
             crate::supervisor::WorkerOperation::RestoreSelection,
         );
-        let position = if anchor.revision == self.displayed_revision {
+        let applications = self.displayed_category.applications();
+        let position = if anchor.applications != applications {
+            None
+        } else if anchor.revision == self.displayed_revision {
             self.ids.iter().position(|id| *id == anchor.entry_id)
         } else {
-            let Ok(index) = self.index.try_read() else {
+            let Some(index) = self.displayed_index() else {
                 return;
             };
-            if self.displayed_revision != self.index_revision.load(Ordering::Acquire) {
-                return;
-            }
             let anchor_id = anchor.entry_id as usize;
             if index
                 .entries()
                 .get(anchor_id)
                 .is_some_and(|entry| entry.attributes & 0x80000000 == 0)
-                && index.full_path(anchor_id) == anchor.path
+                && crate::search_category::target(&index, anchor_id, applications) == anchor.path
             {
                 self.ids.iter().position(|id| *id == anchor.entry_id)
             } else {
@@ -2002,7 +2479,8 @@ impl App {
                 self.ids.iter().position(|&id| {
                     let id = id as usize;
                     let entry_name = std::ffi::OsStr::new(index.name(id));
-                    name.is_none_or(|name| name == entry_name) && index.full_path(id) == anchor.path
+                    (applications || name.is_none_or(|name| name == entry_name))
+                        && crate::search_category::target(&index, id, applications) == anchor.path
                 })
             }
         };
@@ -2027,18 +2505,24 @@ impl App {
                 SendMessageW(list, LVM_SETSELECTIONMARK, 0, row as isize);
                 SendMessageW(list, LVM_ENSUREVISIBLE, row, 0);
                 let entry_id = self.ids[row];
-                if let Ok(index) = self.index.try_read()
-                    && self.displayed_revision == self.index_revision.load(Ordering::Acquire)
-                    && index
+                let restored = self.displayed_index().and_then(|index| {
+                    index
                         .entries()
                         .get(entry_id as usize)
-                        .is_some_and(|entry| entry.attributes & 0x80000000 == 0)
-                {
-                    self.selection = Some(SelectionAnchor {
-                        entry_id,
-                        revision: self.displayed_revision,
-                        path: index.full_path(entry_id as usize),
-                    });
+                        .filter(|entry| entry.attributes & 0x80000000 == 0)
+                        .map(|_| SelectionAnchor {
+                            entry_id,
+                            revision: self.displayed_revision,
+                            path: crate::search_category::target(
+                                &index,
+                                entry_id as usize,
+                                applications,
+                            ),
+                            applications,
+                        })
+                });
+                if restored.is_some() {
+                    self.selection = restored;
                 }
             } else {
                 self.selection = None;
@@ -2230,12 +2714,13 @@ impl App {
                     self.result_icons = Some(icons);
                 },
                 UiEvent::Icons(_, _) => {}
-                UiEvent::Progress(p) => unsafe {
+                UiEvent::Progress(p) if !self.category.applications() => unsafe {
                     self.notice(format!(
                         "正在扫描：文件 {} · 目录 {} · 读取失败 {} 次\n{}",
                         p.files, p.folders, p.errors, p.current
                     ));
                 },
+                UiEvent::Progress(_) => {}
                 UiEvent::Indexed(result, seconds) => {
                     self.indexing = false;
                     self.index_ready = result.is_ok();
@@ -2251,14 +2736,21 @@ impl App {
                     }
                     match result {
                         Ok(()) => {
+                            self.had_index = true;
+                            if self.category.applications() {
+                                continue;
+                            }
                             self.pending_presentation = None;
                             unsafe {
                                 KillTimer(self.hwnd, PRESENTATION_RETRY);
                             }
-                            self.had_index = true;
                             self.ids = Arc::new(Vec::new());
                             if let Some(accessibility) = &self.result_accessibility {
-                                accessibility.publish(self.ids.clone(), self.displayed_revision);
+                                accessibility.publish(
+                                    self.ids.clone(),
+                                    self.displayed_revision,
+                                    None,
+                                );
                             }
                             unsafe {
                                 SendMessageW(
@@ -2271,12 +2763,14 @@ impl App {
                                 self.notice(format!("索引完成 · 用时 {:.2} 秒", seconds));
                             }
                         }
-                        Err(e) => unsafe {
+                        Err(e) if !self.category.applications() => unsafe {
                             self.notice(e);
                         },
+                        Err(_) => {}
                     }
                 }
                 UiEvent::Changed(result) => match result {
+                    Ok(_) if self.category.applications() => {}
                     Ok(update) => {
                         let skip = self.index_ready
                             && update.parents.as_ref().is_some_and(|parents| {
@@ -2316,13 +2810,15 @@ impl App {
                 UiEvent::WatchFailed(error) => {
                     self.index_ready = false;
                     self.watch_error = Some(error.clone());
-                    unsafe {
-                        self.notice(error);
+                    if !self.category.applications() {
+                        unsafe { self.notice(error) };
                     }
                 }
-                UiEvent::Searched(generation, revision, result)
+                UiEvent::Searched(generation, revision, category, result)
                     if generation == self.generation
-                        && revision == self.index_revision.load(Ordering::Acquire) =>
+                        && category == self.category
+                        && (category.applications()
+                            || revision == self.index_revision.load(Ordering::Acquire)) =>
                 {
                     if TRACE_FILE.get().is_some() {
                         unsafe {
@@ -2338,15 +2834,21 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok((result, scope)) => {
+                        Ok((result, scope, applications)) => {
                             let _operation = crate::supervisor::track_operation(
                                 crate::supervisor::WorkerOperation::ApplyResults,
                             );
                             self.displayed_revision = revision;
+                            self.displayed_category = category;
+                            self.displayed_apps = applications;
                             self.result_scope = Some((generation, scope));
                             self.ids = result.ids;
                             if let Some(accessibility) = &self.result_accessibility {
-                                accessibility.publish(self.ids.clone(), revision);
+                                accessibility.publish(
+                                    self.ids.clone(),
+                                    revision,
+                                    self.displayed_apps.clone(),
+                                );
                             }
                             unsafe {
                                 SendMessageW(
@@ -2383,21 +2885,22 @@ impl App {
                                     }
                                 }
                             }
-                            let scanning = if self.indexing {
+                            let scanning = if self.indexing && !category.applications() {
                                 " · 后台正在更新索引"
                             } else {
                                 ""
                             };
                             let index_counts = self
-                                .index
-                                .try_read()
-                                .ok()
+                                .displayed_index()
                                 .map(|index| IndexCounts::read(&index));
-                            let warning = self
-                                .watch_error
-                                .as_ref()
-                                .map(|e| format!(" · {e}"))
-                                .unwrap_or_default();
+                            let warning = if category.applications() {
+                                String::new()
+                            } else {
+                                self.watch_error
+                                    .as_ref()
+                                    .map(|e| format!(" · {e}"))
+                                    .unwrap_or_default()
+                            };
                             let selection_warning = if self.selection_lost {
                                 self.selection_lost = false;
                                 " · 上次选择的项目已删除、改名或不在当前结果中，已清除选择"
@@ -2416,12 +2919,9 @@ impl App {
                             }
                             self.presentation_ticket = self.presentation_ticket.wrapping_add(1);
                             let trace_details = if TRACE_FILE.get().is_some() {
-                                let cache_stats = self
-                                    .index
-                                    .try_read()
-                                    .ok()
-                                    .map(|index| index.name_order_stats());
-                                let details = serde_json::json!({"generation":generation,"revision":revision,"total":result.total,"query":unsafe{text(GetDlgItem(self.hwnd, QUERY as i32))},"phonetic":self.config.chinese_phonetic,"cache_stats":cache_stats,"presentation_ticket":self.presentation_ticket,"ids_ptr":Arc::as_ptr(&self.ids) as usize,"ids_len":self.ids.len()});
+                                let cache_stats =
+                                    self.displayed_index().map(|index| index.name_order_stats());
+                                let details = serde_json::json!({"generation":generation,"revision":revision,"total":result.total,"query":unsafe{text(GetDlgItem(self.hwnd, QUERY as i32))},"category":category.label(),"phonetic":self.config.chinese_phonetic,"cache_stats":cache_stats,"presentation_ticket":self.presentation_ticket,"ids_ptr":Arc::as_ptr(&self.ids) as usize,"ids_len":self.ids.len()});
                                 unsafe {
                                     trace_note(
                                         self.hwnd,
@@ -2455,12 +2955,21 @@ impl App {
                         },
                     }
                 }
-                UiEvent::Searched(_, _, _) => {}
+                UiEvent::Searched(_, _, _, _) => {}
             }
         }
     }
     unsafe fn selected(&self) -> Option<usize> {
-        if self.displayed_revision != self.index_revision.load(Ordering::Acquire) {
+        if self.displayed_category != self.category {
+            return None;
+        }
+        unsafe { self.selected_displayed() }
+    }
+
+    unsafe fn selected_displayed(&self) -> Option<usize> {
+        if self.displayed_apps.is_none()
+            && self.displayed_revision != self.index_revision.load(Ordering::Acquire)
+        {
             return None;
         }
         let row = unsafe {
@@ -2477,8 +2986,38 @@ impl App {
             self.ids.get(row as usize).map(|id| *id as usize)
         }
     }
+    unsafe fn select_category(&mut self, category: SearchCategory, request: bool) {
+        let changed = self.category != category;
+        let labels_changed = self.category.applications() != category.applications();
+        self.category = category;
+        unsafe {
+            for (value, id, _, _) in CATEGORY_CONTROLS {
+                let button = GetDlgItem(self.hwnd, id as i32);
+                let selected = value == category;
+                if checked(button) != selected {
+                    check(button, selected);
+                }
+                if changed {
+                    InvalidateRect(button, null(), 0);
+                }
+            }
+            if labels_changed
+                && let Err(error) = self.update_category_labels(category.applications())
+            {
+                self.notice(error.to_string());
+            }
+            if changed && request {
+                self.queue_search();
+            }
+        }
+    }
+
     unsafe fn act(&mut self, id: u16) {
         unsafe {
+            if let Some(category) = category_for_control(id) {
+                self.select_category(category, true);
+                return;
+            }
             match id {
                 SEARCH => self.queue_search(),
                 REBUILD => self.start_index(false),
@@ -2514,21 +3053,18 @@ impl App {
                     }
                     self.queue_search();
                 }
-                FILTER => self.queue_search(),
                 OPEN | FOLDER | COPY => {
                     let Some(index) = self.selected() else {
                         self.notice("请先在搜索结果中选择一个文件或目录。".into());
                         return;
                     };
-                    let path = {
-                        let Ok(data) = self.index.try_read() else {
+                    let applications = self.displayed_category.applications();
+                    let (path, location) = {
+                        let Some(data) = self.displayed_index() else {
                             self.notice("索引正在更新，请稍后重试。".into());
                             return;
                         };
-                        if index >= data.entries().len()
-                            || self.displayed_revision
-                                != self.index_revision.load(Ordering::Acquire)
-                        {
+                        if index >= data.entries().len() {
                             drop(data);
                             self.notice("索引已变化，请重新选择搜索结果。".into());
                             self.queue_search();
@@ -2540,15 +3076,36 @@ impl App {
                             self.queue_search();
                             return;
                         }
-                        data.full_path(index)
+                        let target = crate::search_category::target(&data, index, applications);
+                        let location = match &data {
+                            DisplayIndex::Applications(catalog) => {
+                                catalog.location(index).map(std::path::Path::to_owned)
+                            }
+                            DisplayIndex::Files(_) => None,
+                        };
+                        (target, location)
                     };
                     if id == COPY {
                         match clipboard(self.hwnd, &path.to_string_lossy()) {
+                            Ok(()) if applications => {
+                                self.notice("应用启动入口已复制到剪贴板。".into())
+                            }
                             Ok(()) => self.notice("完整路径已复制到剪贴板。".into()),
                             Err(e) => self.notice(format!("复制路径失败：{e:#}")),
                         }
                     } else {
-                        let target = if id == FOLDER {
+                        let target = if id == FOLDER && applications {
+                            let Some(directory) =
+                                location.as_deref().and_then(std::path::Path::parent)
+                            else {
+                                self.notice(
+                                    "此应用使用 Windows 注册的启动入口，可直接打开或复制入口。"
+                                        .into(),
+                                );
+                                return;
+                            };
+                            directory
+                        } else if id == FOLDER {
                             path.parent().unwrap_or(&path)
                         } else {
                             &path
@@ -3272,7 +3829,8 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
                 || !app.can_search()
                 || ticket.generation != app.generation
                 || ticket.revision != app.displayed_revision
-                || ticket.revision != app.index_revision.load(Ordering::Acquire)
+                || (!app.displayed_category.applications()
+                    && ticket.revision != app.index_revision.load(Ordering::Acquire))
                 || !Arc::ptr_eq(&ticket.ids, &app.ids)
                 || ticket.status != app.status
             {
@@ -3315,7 +3873,8 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
             || !app.can_search()
             || ticket.generation != app.generation
             || ticket.revision != app.displayed_revision
-            || ticket.revision != app.index_revision.load(Ordering::Acquire)
+            || (!app.displayed_category.applications()
+                && ticket.revision != app.index_revision.load(Ordering::Acquire))
             || !Arc::ptr_eq(&ticket.ids, &app.ids)
             || ticket.status != app.status
         {
@@ -3493,6 +4052,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.act(HIDE);
                 0
             }
+            WM_SYSCOMMAND if w & 0xfff0 == SC_PREFERRED_SORT => {
+                app.apply_sort(SortOrder::Preferred);
+                0
+            }
             WM_LBUTTONDOWN => {
                 let mut client: RECT = zeroed();
                 GetClientRect(hwnd, &mut client);
@@ -3516,9 +4079,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     app.search_epoch.store(app.generation, Ordering::Release);
                     app.search_dirty = true;
                     SetTimer(hwnd, DEBOUNCE, 150, None);
-                } else if code == BN_CLICKED as u16
-                    || (id == FILTER && code == CBN_SELCHANGE as u16)
-                {
+                } else if code == BN_CLICKED as u16 {
                     app.act(id);
                 }
                 0
@@ -3587,7 +4148,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         OPEN => Some(Button::Outline),
                         REBUILD | SETTINGS | FOLDER | COPY | EXIT => Some(Button::Secondary),
                         HELP => Some(Button::Link),
-                        _ => None,
+                        id => category_for_control(id)
+                            .map(|category| Button::Category(category == app.category)),
                     };
                     if let Some(style) = style {
                         let draw = &*(l as *const NMCUSTOMDRAW);
@@ -3623,13 +4185,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             }
                             if (text_requested || icon_requested)
                                 && let Some(&id) = app.ids.get(row)
-                                && let Ok(index) = app.index.try_read()
-                                && app.displayed_revision
-                                    == app.index_revision.load(Ordering::Acquire)
+                                && let Some(index) = app.displayed_index()
                             {
                                 let id = id as usize;
                                 if text_requested {
-                                    value = result_cell_text(&index, id, info.item.iSubItem);
+                                    value = result_cell_text(
+                                        &index,
+                                        id,
+                                        info.item.iSubItem,
+                                        app.displayed_category.applications(),
+                                    );
                                 }
                                 if icon_requested && let Some(entry) = index.entries().get(id) {
                                     info.item.iImage = ResultIcons::index(
@@ -3856,7 +4421,12 @@ unsafe fn clipboard(hwnd: HWND, value: &str) -> Result<()> {
         Ok(())
     }
 }
-pub(crate) fn result_cell_text(index: &Index, id: usize, column: i32) -> Option<String> {
+pub(crate) fn result_cell_text(
+    index: &Index,
+    id: usize,
+    column: i32,
+    applications: bool,
+) -> Option<String> {
     let entry = index.entries().get(id)?;
     if entry.attributes & 0x80000000 != 0 {
         return None;
@@ -3864,6 +4434,7 @@ pub(crate) fn result_cell_text(index: &Index, id: usize, column: i32) -> Option<
     Some(match column {
         0 => index.name(id).to_owned(),
         1 => index.parent_path(id).to_owned(),
+        2 if applications => "应用程序".into(),
         2 if entry.attributes & 0x10 != 0 => "目录".into(),
         2 => format_size(entry.size),
         3 => format_utc(entry.modified),

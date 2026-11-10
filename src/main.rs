@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_catalog;
 mod bench_server;
 mod header_accessibility;
 mod index_diagnostics;
@@ -7,6 +8,7 @@ mod main_style;
 mod presentation;
 mod result_accessibility;
 mod result_icons;
+mod search_category;
 mod supervisor;
 mod ui;
 use anyhow::{Context, Result};

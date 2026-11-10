@@ -95,6 +95,10 @@ fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+fn fixture_stem(name: &str) -> &str {
+    name.split_once('.').unwrap().0
+}
+
 fn expected_if_order(sort: SortOrder) -> Vec<PathBuf> {
     let expected = plain(&IF_NAMES);
     let mut rows: Vec<_> = ROWS
@@ -112,7 +116,15 @@ fn expected_if_order(sort: SortOrder) -> Vec<PathBuf> {
             let a_parent = PARENTS[*a_parent as usize];
             let b_parent = PARENTS[*b_parent as usize];
             let primary = match sort {
-                SortOrder::Name => Ordering::Equal,
+                SortOrder::Name | SortOrder::Preferred => {
+                    let title = folded(fixture_stem(a_name)).cmp(&folded(fixture_stem(b_name)));
+                    let kind = if sort == SortOrder::Preferred {
+                        b_name.ends_with(".txt").cmp(&a_name.ends_with(".txt"))
+                    } else {
+                        Ordering::Equal
+                    };
+                    kind.then(title).then_with(|| b_ordinal.cmp(a_ordinal))
+                }
                 SortOrder::Path => folded(&format!(r"{a_parent}\{a_name}"))
                     .cmp(&folded(&format!(r"{b_parent}\{b_name}"))),
                 // Fixture size and modified are strictly increasing by ordinal.

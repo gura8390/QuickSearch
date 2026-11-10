@@ -66,6 +66,7 @@ pub(crate) enum Button {
     Outline,
     Secondary,
     Link,
+    Category(bool),
 }
 
 pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: u32) {
@@ -85,6 +86,10 @@ pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: 
         Secondary => (rgb(247, 250, 255), LINE, TEXT),
         Link if active => (rgb(222, 233, 247), rgb(222, 233, 247), BLUE),
         Link => (TOP, TOP, BLUE),
+        Category(true) if active => (rgb(210, 228, 251), BLUE, BLUE),
+        Category(true) => (rgb(225, 238, 255), rgb(125, 166, 222), BLUE),
+        Category(false) if active => (rgb(234, 242, 252), rgb(154, 177, 208), TEXT),
+        Category(false) => (rgb(247, 250, 255), LINE, TEXT),
     };
 
     unsafe {
