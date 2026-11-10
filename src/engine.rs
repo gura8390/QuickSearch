@@ -1,5 +1,6 @@
 //! 独立的目录索引；不调用 Everything 或其后台服务。
 use crate::directory_pool::{DirectoryPool, PoolReserve};
+use crate::query::{SearchOptions, SortOrder};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -13,12 +14,26 @@ use std::time::{Duration, Instant};
 pub const ATTR_DIRECTORY: u32 = 0x10;
 pub const ATTR_HIDDEN: u32 = 0x2;
 pub const ATTR_REPARSE_POINT: u32 = 0x400;
+// Only the in-memory Windows application catalog sets this marker.
+pub(crate) const ATTR_APPLICATION_ENTRY: u32 = 0x4000_0000;
 pub const ATTR_DELETED: u32 = 0x8000_0000;
 const MAGIC: &[u8; 8] = b"WWSSIDX1";
+// Bump if the complete natural-name order or the encoding changes.
+const WAKE_NATURAL_ORDER_MAGIC: &[u8; 8] = b"JNAME003";
+const WAKE_PRIORITY_ORDER_MAGIC: &[u8; 8] = b"JPRIO001";
+const MAX_WAKE_ORDER_DELTA: usize = 128;
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 const INCREMENTAL_LARGE_BYTES: usize = 16 * 1024 * 1024;
 const HIBERNATION_NAME_GROWTH_BYTES: usize = 4 * 1024 * 1024;
+
+fn wake_order_magic(sort: SortOrder) -> Result<&'static [u8; 8]> {
+    match sort {
+        SortOrder::Name => Ok(WAKE_NATURAL_ORDER_MAGIC),
+        SortOrder::Preferred => Ok(WAKE_PRIORITY_ORDER_MAGIC),
+        _ => anyhow::bail!("休眠排序方式无效"),
+    }
+}
 
 // Only the opt-in presentation verifier enables this diagnostic. In ordinary
 // operation no timestamps, JSON values or path copies are created for it.
@@ -220,6 +235,7 @@ pub struct NameOrderStats {
 
 #[derive(Clone, Debug)]
 pub struct NameOrderSnapshot {
+    sort: SortOrder,
     pub base: Arc<Vec<u32>>,
     pub dirty_ids: Arc<Vec<u32>>,
     pub dirty_words: Arc<Vec<u64>>,
@@ -236,7 +252,8 @@ impl NameOrderSnapshot {
 
 #[derive(Default, Debug)]
 struct NameOrderCache {
-    built: bool,
+    sort: Option<SortOrder>,
+    verified_wake_order: bool,
     base: Arc<Vec<u32>>,
     dirty_ids: Arc<Vec<u32>>,
     dirty_words: Arc<Vec<u64>>,
@@ -265,7 +282,7 @@ impl NameOrderCache {
 
     fn mark_dirty(&mut self, id: usize) {
         self.typed_prefix = None;
-        if !self.built {
+        if self.sort.is_none() {
             return;
         }
         let words = Arc::make_mut(&mut self.dirty_words);
@@ -369,7 +386,7 @@ impl Index {
                 name_start: u32::try_from(names.len())?,
                 name_len: u32::try_from(name.len())?,
                 parent: u32::try_from(targets.len())?,
-                attributes: 0,
+                attributes: ATTR_APPLICATION_ENTRY,
                 size: 0,
                 modified: 0,
             });
@@ -558,11 +575,263 @@ impl Index {
         }
     }
 
-    pub(crate) fn has_name_order(&self) -> bool {
+    pub(crate) fn has_complete_order(&self, sort: SortOrder) -> bool {
         self.name_order
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .built
+            .sort
+            == Some(sort)
+    }
+
+    fn complete_cached_name_order(
+        &self,
+        sort: SortOrder,
+        verified_only: bool,
+    ) -> Option<Arc<Vec<u32>>> {
+        let cache = self.name_order.lock().ok()?;
+        (cache.sort == Some(sort)
+            && (!verified_only || cache.verified_wake_order)
+            && cache.dirty_ids.is_empty()
+            && cache.base.len() == (self.stats.files + self.stats.folders) as usize)
+            .then(|| Arc::clone(&cache.base))
+    }
+
+    pub(crate) fn reconcile_verified_wake_order(
+        &self,
+        sort: SortOrder,
+    ) -> Result<Option<Arc<Vec<u32>>>> {
+        let mut cache = self
+            .name_order
+            .lock()
+            .map_err(|_| anyhow::anyhow!("名称顺序缓存不可用"))?;
+        if cache.sort != Some(sort)
+            || !cache.verified_wake_order
+            || cache.dirty_ids.len() > MAX_WAKE_ORDER_DELTA
+        {
+            return Ok(None);
+        }
+        let live = (self.stats.files + self.stats.folders) as usize;
+        if cache.dirty_ids.is_empty() {
+            return Ok((cache.base.len() == live).then(|| Arc::clone(&cache.base)));
+        }
+
+        let started = Instant::now();
+        let trace = refresh_trace_started();
+        let dirty_count = cache.dirty_ids.len();
+        let compare =
+            |left, right| crate::query::compare_ordered_name_ids(self, None, left, right, sort);
+        let mut delta: Vec<_> = cache
+            .dirty_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.entries
+                    .get(*id as usize)
+                    .is_some_and(|entry| entry.attributes & ATTR_DELETED == 0)
+            })
+            .collect();
+        delta.sort_unstable_by(|left, right| compare(*left, *right));
+
+        let base = &cache.base;
+        let clean = |id: u32| {
+            cache
+                .dirty_words
+                .get(id as usize / 64)
+                .is_none_or(|word| word & (1u64 << (id % 64)) == 0)
+        };
+        let mut ids = Vec::new();
+        if ids.try_reserve_exact(live).is_err() {
+            return Ok(None);
+        }
+        let mut copied = 0;
+        for id in delta {
+            // Dirty IDs may have changed their sort key, so never compare them
+            // when searching the old order. Clean IDs retain their ordering.
+            let (mut low, mut high) = (copied, base.len());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let probe = (middle..high)
+                    .find(|&i| clean(base[i]))
+                    .or_else(|| (low..middle).rev().find(|&i| clean(base[i])));
+                let Some(probe) = probe else { break };
+                if compare(base[probe], id).is_lt() {
+                    low = probe + 1;
+                } else {
+                    high = probe;
+                }
+            }
+            ids.extend(base[copied..low].iter().copied().filter(|&id| clean(id)));
+            ids.push(id);
+            copied = low;
+        }
+        ids.extend(base[copied..].iter().copied().filter(|&id| clean(id)));
+        if ids.len() != live {
+            return Ok(None);
+        }
+        let ids = Arc::new(ids);
+        cache.base = Arc::clone(&ids);
+        cache.dirty_ids = Arc::default();
+        cache.dirty_words = Arc::new(vec![0; self.entries.len().div_ceil(64)]);
+        cache.stats.published_results += 1;
+        cache.stats.publish_ms += started.elapsed().as_secs_f64() * 1000.0;
+        refresh_trace(
+            "wake_name_order_delta",
+            None,
+            trace,
+            || serde_json::json!({"dirty_ids":dirty_count,"entries":live}),
+        );
+        Ok(Some(ids))
+    }
+
+    pub(crate) fn write_wake_order(
+        &self,
+        path: &Path,
+        db_checksum: u64,
+        sort: SortOrder,
+    ) -> Result<bool> {
+        // Preparation can reorder entry IDs and clear a previously warm
+        // cache. Hibernation only saves an order that can still be reused.
+        let started = refresh_trace_started();
+        let order_stats = self.name_order_stats();
+        let built = self.has_complete_order(sort);
+        if !built || order_stats.dirty_len > MAX_WAKE_ORDER_DELTA {
+            refresh_trace(
+                "wake_name_order_skip",
+                None,
+                started,
+                || serde_json::json!({"built":built,"dirty_ids":order_stats.dirty_len}),
+            );
+            return Ok(false);
+        }
+        let reused = self
+            .complete_cached_name_order(sort, false)
+            .or_else(|| self.reconcile_verified_wake_order(sort).ok().flatten());
+        let reused_clean = reused.is_some();
+        let ids = match reused {
+            Some(ids) => ids,
+            None => {
+                crate::query::search(
+                    self,
+                    "",
+                    &SearchOptions {
+                        sort,
+                        ..Default::default()
+                    },
+                    usize::MAX,
+                )?
+                .ids
+            }
+        };
+        let build_ms = self.name_order_stats().build_ms - order_stats.build_ms;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary = path.with_extension(format!("{}.{unique}.tmp", std::process::id()));
+        let write_started = Instant::now();
+        let result = (|| -> Result<()> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            let mut writer = HashedWriter::new(BufWriter::with_capacity(64 * 1024, file));
+            writer.write_all(wake_order_magic(sort)?)?;
+            writer.write_all(&db_checksum.to_le_bytes())?;
+            writer.write_all(&(ids.len() as u64).to_le_bytes())?;
+            let mut wire = [0u8; 64 * 1024];
+            for batch in ids.chunks(wire.len() / 4) {
+                for (bytes, id) in wire.chunks_exact_mut(4).zip(batch) {
+                    bytes.copy_from_slice(&id.to_le_bytes());
+                }
+                writer.write_all(&wire[..batch.len() * 4])?;
+            }
+            let checksum = writer.checksum;
+            writer.inner.write_all(&checksum.to_le_bytes())?;
+            writer.inner.flush()?;
+            writer.inner.get_ref().sync_all()?;
+            drop(writer);
+            atomic_replace(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        refresh_trace("wake_name_order_write", None, started, || {
+            serde_json::json!({"reused_clean":reused_clean,"entries":ids.len(),
+                "bytes":32+ids.len()*4,"cache_build_ms":build_ms,
+                "write_ms":write_started.elapsed().as_secs_f64()*1000.0,"ok":result.is_ok(),"sort":sort})
+        });
+        result.map(|()| true)
+    }
+
+    fn attach_wake_order(
+        &mut self,
+        path: &Path,
+        db_checksum: u64,
+        sort: SortOrder,
+    ) -> Result<usize> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1).custom_flags(0x0020_0000);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        let live = (self.stats.files + self.stats.folders) as usize;
+        ensure!(
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.len() == 32 + 4 * live as u64,
+            "休眠排序文件无效或长度不符"
+        );
+        let mut reader = HashedReader::new(BufReader::with_capacity(64 * 1024, file));
+        let mut magic = [0; 8];
+        reader.read_exact(&mut magic)?;
+        ensure!(
+            &magic == wake_order_magic(sort)?
+                && reader.u64()? == db_checksum
+                && reader.u64()? == live as u64,
+            "休眠排序版本或数据库校验值不符"
+        );
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(live)?;
+        let has_deleted = live != self.entries.len();
+        let mut seen = vec![0u64; self.entries.len().div_ceil(64)];
+        let mut wire = [0u8; 64 * 1024];
+        while ids.len() < live {
+            let count = (live - ids.len()).min(wire.len() / 4);
+            reader.read_exact(&mut wire[..count * 4])?;
+            for chunk in wire[..count * 4].chunks_exact(4) {
+                let id = u32::from_le_bytes(chunk.try_into()?);
+                let pos = id as usize;
+                ensure!(
+                    pos < self.entries.len()
+                        && (!has_deleted || self.entries[pos].attributes & ATTR_DELETED == 0),
+                    "休眠排序包含无效或已删除编号"
+                );
+                let bit = 1u64 << (pos % 64);
+                ensure!(seen[pos / 64] & bit == 0, "休眠排序包含重复编号");
+                seen[pos / 64] |= bit;
+                ids.push(id);
+            }
+        }
+        let mut trailer = [0; 8];
+        reader.inner.read_exact(&mut trailer)?;
+        ensure!(
+            reader.checksum == u64::from_le_bytes(trailer),
+            "休眠排序校验失败"
+        );
+        // The checksum binds the exact ID order to the validated snapshot.
+        // Mutations after load continue through the existing dirty-ID ledger.
+        seen.fill(0);
+        let cache = self.name_order.get_mut().unwrap_or_else(|e| e.into_inner());
+        cache.base = Arc::new(ids);
+        cache.dirty_words = Arc::new(seen);
+        cache.sort = Some(sort);
+        cache.verified_wake_order = true;
+        Ok(live)
     }
 
     pub(crate) fn typed_name_prefix(&self) -> Option<Arc<crate::query::TypedNamePrefix>> {
@@ -623,6 +892,10 @@ impl Index {
         }
     }
 
+    pub(crate) fn existing_name_prefix_keys(&self) -> Option<&[u64]> {
+        self.name_prefixes.get()?.as_deref()
+    }
+
     pub(crate) fn name_prefix_keys(&self) -> Option<&[u64]> {
         use rayon::prelude::*;
         if self.entries.len() < crate::parallel::MIN_PARALLEL_ENTRIES {
@@ -676,35 +949,81 @@ impl Index {
         }
     }
 
+    fn build_complete_order(&self, sort: SortOrder, keys: Option<&[u64]>) -> Result<Vec<u32>> {
+        let live_ids = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.attributes & ATTR_DELETED == 0)
+            .map(|(id, _)| id as u32);
+        let compare = |left: &u32, right: &u32| {
+            crate::query::compare_name_ids_keyed(self, keys, *left, *right)
+        };
+        let mut ids = Vec::new();
+        if sort == SortOrder::Preferred {
+            // Group by type before sorting. Comparisons inside a group then
+            // use the same natural order as the ungrouped Name mode.
+            let group = |id: u32| crate::query::result_sort_group(self, id as usize);
+            let mut counts = [0usize; 4];
+            for id in live_ids.clone() {
+                counts[group(id)] += 1;
+            }
+            let live = counts.iter().sum();
+            ids.try_reserve_exact(live)
+                .context("无法预留优先级顺序缓存")?;
+            ids.resize(live, 0);
+            let mut next = [0, counts[0], counts[0] + counts[1], live - counts[3]];
+            for id in live_ids {
+                let slot = &mut next[group(id)];
+                ids[*slot] = id;
+                *slot += 1;
+            }
+            let mut remaining = ids.as_mut_slice();
+            for count in counts {
+                let (group_ids, rest) = remaining.split_at_mut(count);
+                crate::parallel::sort_unstable_by(group_ids, compare);
+                remaining = rest;
+            }
+        } else {
+            ids.try_reserve_exact(live_ids.clone().count())
+                .context("无法预留名称顺序缓存")?;
+            ids.extend(live_ids);
+            crate::parallel::sort_unstable_by(&mut ids, compare);
+        }
+        Ok(ids)
+    }
+
+    #[cfg(test)]
     pub(crate) fn name_order_snapshot(&self) -> Result<NameOrderSnapshot> {
-        let keys = self.name_prefix_keys();
+        self.complete_order_snapshot(SortOrder::Name)
+    }
+
+    pub(crate) fn complete_order_snapshot(&self, sort: SortOrder) -> Result<NameOrderSnapshot> {
+        ensure!(
+            matches!(sort, SortOrder::Name | SortOrder::Preferred),
+            "完整排序方式无效"
+        );
+        let keys = if self.has_complete_order(sort) {
+            self.existing_name_prefix_keys()
+        } else {
+            self.name_prefix_keys()
+        };
         let mut cache = self
             .name_order
             .lock()
             .map_err(|_| anyhow::anyhow!("名称顺序缓存不可用"))?;
-        if !cache.built {
+        let compare =
+            |left, right| crate::query::compare_ordered_name_ids(self, keys, left, right, sort);
+        if cache.sort != Some(sort) {
             let clock = Instant::now();
-            let live_count = self
-                .entries
-                .iter()
-                .filter(|entry| entry.attributes & ATTR_DELETED == 0)
-                .count();
-            let mut ids = Vec::new();
-            ids.try_reserve_exact(live_count)
-                .context("无法预留名称顺序缓存")?;
-            ids.extend(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.attributes & ATTR_DELETED == 0)
-                    .map(|(id, _)| id as u32),
-            );
-            crate::parallel::sort_unstable_by(&mut ids, |left, right| {
-                crate::query::compare_name_ids_keyed(self, keys, *left, *right)
-            });
-            cache.base = Arc::new(ids);
+            cache.sort = None;
+            cache.verified_wake_order = false;
+            cache.base = Arc::default();
+            cache.dirty_ids = Arc::default();
+            cache.dirty_words = Arc::default();
+            cache.base = Arc::new(self.build_complete_order(sort, keys)?);
             cache.dirty_words = Arc::new(vec![0; self.entries.len().div_ceil(64)]);
-            cache.built = true;
+            cache.sort = Some(sort);
             cache.stats.builds += 1;
             cache.stats.build_ms += clock.elapsed().as_secs_f64() * 1000.0;
         } else if cache.dirty_ids.len() > (cache.base.len() / 20).max(4096) {
@@ -715,9 +1034,7 @@ impl Index {
                 .copied()
                 .filter(|id| self.entries[*id as usize].attributes & ATTR_DELETED == 0)
                 .collect();
-            crate::parallel::sort_unstable_by(&mut delta, |left, right| {
-                crate::query::compare_name_ids_keyed(self, keys, *left, *right)
-            });
+            crate::parallel::sort_unstable_by(&mut delta, |left, right| compare(*left, *right));
             let clean = cache.base.iter().copied().filter(|id| {
                 self.entries[*id as usize].attributes & ATTR_DELETED == 0
                     && cache
@@ -739,7 +1056,7 @@ impl Index {
                 .try_reserve_exact(merged_len)
                 .context("无法合并名称顺序缓存")?;
             while let (Some(&left), Some(&right)) = (clean.peek(), delta.peek()) {
-                if crate::query::compare_name_ids_keyed(self, keys, left, right).is_le() {
+                if compare(left, right).is_le() {
                     merged.push(clean.next().unwrap());
                 } else {
                     merged.push(delta.next().unwrap());
@@ -756,6 +1073,7 @@ impl Index {
         let mut stats = cache.stats();
         self.populate_prefix_stats(&mut stats);
         Ok(NameOrderSnapshot {
+            sort,
             base: Arc::clone(&cache.base),
             dirty_ids: Arc::clone(&cache.dirty_ids),
             dirty_words: Arc::clone(&cache.dirty_words),
@@ -763,7 +1081,7 @@ impl Index {
         })
     }
 
-    /// Publish an already validated complete Name result without copying IDs.
+    /// Publish an already validated complete order without copying IDs.
     /// The caller holds &Index for the entire scan/merge, so entries cannot
     /// change. A concurrent cache publication is detected via all three Arcs.
     /// Allocation failure keeps both the result and old cache fully usable.
@@ -777,7 +1095,7 @@ impl Index {
             .name_order
             .lock()
             .map_err(|_| anyhow::anyhow!("名称顺序缓存不可用"))?;
-        if !cache.built
+        if cache.sort != Some(expected.sort)
             || ids.len() != (self.stats.files + self.stats.folders) as usize
             || !Arc::ptr_eq(&cache.base, &expected.base)
             || !Arc::ptr_eq(&cache.dirty_ids, &expected.dirty_ids)
@@ -805,7 +1123,7 @@ impl Index {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.typed_prefix = None;
-        if !cache.built {
+        if cache.sort.is_none() {
             return;
         }
         for id in range {
@@ -1096,7 +1414,13 @@ impl Index {
             }
             item.attributes |= ATTR_DELETED;
             self.incremental.deleted_count += 1;
-            self.clear_typed_name_prefix();
+            let cache = self.name_order.get_mut().unwrap_or_else(|e| e.into_inner());
+            cache.typed_prefix = None;
+            // The ordinary scan checks liveness independently. The verified
+            // wake merge needs the tombstone in its small sorted-ID overlay.
+            if cache.verified_wake_order {
+                cache.mark_dirty(id);
+            }
         }
     }
 
@@ -1794,6 +2118,10 @@ impl Index {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_with_checksum(path).map(|_| ())
+    }
+
+    pub fn save_with_checksum(&self, path: &Path) -> Result<u64> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).context("无法创建索引目录")?;
         }
@@ -1807,7 +2135,7 @@ impl Index {
             .as_nanos();
         let temporary =
             path.with_file_name(format!(".{filename}.{}.{}.tmp", std::process::id(), unique));
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<u64> {
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1854,7 +2182,7 @@ impl Index {
             out.inner.get_ref().sync_all().context("无法同步索引文件")?;
             drop(out);
             atomic_replace(&temporary, path).context("无法替换索引文件")?;
-            Ok(())
+            Ok(checksum)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -1865,7 +2193,7 @@ impl Index {
     pub fn load(path: &Path) -> Result<Self> {
         let mut file =
             File::open(path).with_context(|| format!("无法打开索引：{}", path.display()))?;
-        Self::load_file(&mut file, None, None)
+        Self::load_file(&mut file, None, None, None)
     }
 
     /// The optional verifier must be an independent read-only handle to the
@@ -1874,16 +2202,17 @@ impl Index {
         file: &mut File,
         interned_name_bytes: Option<u64>,
         verifier: Option<File>,
+        order: Option<(&Path, SortOrder)>,
     ) -> Result<Self> {
         let Some(verifier) = verifier else {
-            return Self::load_file(file, interned_name_bytes, None);
+            return Self::load_file(file, interned_name_bytes, None, order);
         };
         std::thread::scope(|scope| {
             let checksum = std::thread::Builder::new()
                 .name("校验休眠快照".into())
                 .spawn_scoped(scope, || read_wire_checksum(verifier))
                 .ok();
-            Self::load_file(file, interned_name_bytes, checksum)
+            Self::load_file(file, interned_name_bytes, checksum, order)
         })
     }
 
@@ -1891,6 +2220,7 @@ impl Index {
         file: &mut File,
         interned_name_bytes: Option<u64>,
         checksum_worker: Option<std::thread::ScopedJoinHandle<'_, Result<u64>>>,
+        order: Option<(&Path, SortOrder)>,
     ) -> Result<Self> {
         let read_started = refresh_trace_started();
         let length = file.metadata()?.len();
@@ -2119,6 +2449,14 @@ impl Index {
             index.incremental.sorted_len = index.entries.len();
             index.incremental.deleted_count = (count - files - folders) as usize;
             index.incremental.interned_name_bytes = Some(prepared_names);
+            if let Some((path, sort)) = order {
+                let started = refresh_trace_started();
+                let result = index.attach_wake_order(path, checksum, sort);
+                refresh_trace("wake_name_order_read", None, started, || {
+                    serde_json::json!({"entries":result.as_ref().ok(),"ok":result.is_ok(),"sort":sort,
+                        "error":result.as_ref().err().map(ToString::to_string)})
+                });
+            }
         } else {
             let sort_started = refresh_trace_started();
             index.sort_for_incremental();
@@ -3502,6 +3840,239 @@ mod tests {
     }
 
     #[test]
+    fn wake_order_companion_preserves_names_and_rejects_damage_or_other_database() {
+        let fixture = Fixture::new();
+        for name in ["chapter10.txt", "chapter2.txt", "其他.txt"] {
+            fs::write(fixture.0.join(name), b"data").unwrap();
+        }
+        let options = fixture.options();
+        let mut index = scan(&options);
+        let prepared = index.prepare_hibernation().unwrap();
+        let database = fixture.0.join("hibernate.db");
+        let order = fixture.0.join("hibernate.order");
+        let checksum = index.save_with_checksum(&database).unwrap();
+        let load = || {
+            Index::load_hibernation(
+                &mut File::open(&database).unwrap(),
+                Some(prepared),
+                None,
+                Some((&order, SortOrder::Name)),
+            )
+            .unwrap()
+        };
+        assert!(
+            !index
+                .write_wake_order(&order, checksum, SortOrder::Name)
+                .unwrap()
+        );
+        assert!(!order.exists());
+        index.name_order_snapshot().unwrap();
+        assert!(
+            index
+                .write_wake_order(&order, checksum, SortOrder::Name)
+                .unwrap()
+        );
+        let expected = crate::query::search(&index, "", &Default::default(), usize::MAX).unwrap();
+        let mut valid = load();
+        assert_eq!(
+            valid
+                .complete_cached_name_order(SortOrder::Name, true)
+                .unwrap(),
+            expected.ids
+        );
+        assert_eq!(valid.name(expected.ids[0] as usize), "chapter2.txt");
+        let added = fixture.0.join("chapter1.txt");
+        fs::write(&added, b"new").unwrap();
+        let removed = fixture.0.join("chapter10.txt");
+        let renamed = fixture.0.join("chapter21.txt");
+        fs::rename(&removed, &renamed).unwrap();
+        valid
+            .refresh_paths(&[added, removed, renamed], &options)
+            .unwrap();
+        assert!(
+            valid
+                .complete_cached_name_order(SortOrder::Name, true)
+                .is_none()
+        );
+        let delta = valid
+            .reconcile_verified_wake_order(SortOrder::Name)
+            .unwrap()
+            .unwrap();
+        let reference =
+            crate::query::search_reference(&valid, "", &Default::default(), usize::MAX).unwrap();
+        assert_eq!(delta, reference.ids);
+        let names = delta
+            .iter()
+            .map(|&id| valid.name(id as usize))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &names[..3],
+            &["chapter1.txt", "chapter2.txt", "chapter21.txt"]
+        );
+
+        let mut bad = fs::read(&order).unwrap();
+        let end = bad.len() - 1;
+        bad[end] ^= 1;
+        fs::write(&order, bad).unwrap();
+        assert!(
+            load()
+                .complete_cached_name_order(SortOrder::Name, true)
+                .is_none()
+        );
+        assert!(
+            index
+                .write_wake_order(&order, checksum ^ 1, SortOrder::Name)
+                .unwrap()
+        );
+        assert!(
+            load()
+                .complete_cached_name_order(SortOrder::Name, true)
+                .is_none()
+        );
+
+        assert!(
+            index
+                .write_wake_order(&order, checksum, SortOrder::Name)
+                .unwrap()
+        );
+        let good = fs::read(&order).unwrap();
+        let payload_end = good.len() - 8;
+        for replacement in [good[24..28].try_into().unwrap(), u32::MAX.to_le_bytes()] {
+            let mut bad = good.clone();
+            bad[28..32].copy_from_slice(&replacement);
+            let mut checksum = FNV_OFFSET;
+            hash_bytes(&mut checksum, &bad[..payload_end]);
+            bad[payload_end..].copy_from_slice(&checksum.to_le_bytes());
+            fs::write(&order, bad).unwrap();
+            assert!(
+                load()
+                    .complete_cached_name_order(SortOrder::Name, true)
+                    .is_none()
+            );
+        }
+        fs::write(&order, &good[..payload_end]).unwrap();
+        assert!(
+            load()
+                .complete_cached_name_order(SortOrder::Name, true)
+                .is_none()
+        );
+        fs::remove_file(&order).unwrap();
+        assert!(
+            load()
+                .complete_cached_name_order(SortOrder::Name, true)
+                .is_none()
+        );
+        index.sort_for_incremental();
+        assert!(
+            !index
+                .write_wake_order(&order, checksum, SortOrder::Name)
+                .unwrap()
+        );
+        assert!(!order.exists());
+    }
+
+    #[test]
+    fn parallel_empty_wake_order_replays_removals_and_falls_back_past_delta_cap() {
+        let fixture = Fixture::new();
+        let count = crate::parallel::MIN_PARALLEL_ENTRIES;
+        let mut names = String::new();
+        let entries = (0..count)
+            .map(|i| {
+                let start = names.len();
+                let group = i % 4;
+                let extension = [".exe", ".txt", ".bin", ""][group];
+                names.push_str(&format!("第{i}{extension}"));
+                Entry {
+                    name_start: start as u32,
+                    name_len: (names.len() - start) as u32,
+                    parent: 0,
+                    attributes: if group == 3 { ATTR_DIRECTORY } else { 0 },
+                    size: 0,
+                    modified: i as u64,
+                }
+            })
+            .collect();
+        let mut index = Index::from_parts(
+            entries,
+            names,
+            vec![absolute_display_path(&fixture.0).unwrap()],
+            IndexStats {
+                files: (count - count / 4) as u64,
+                folders: (count / 4) as u64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prepared = index.prepare_hibernation().unwrap();
+        let database = fixture.0.join("snapshot.db");
+        let order = fixture.0.join("snapshot.order");
+        let checksum = index.save_with_checksum(&database).unwrap();
+        index.complete_order_snapshot(SortOrder::Preferred).unwrap();
+        assert!(
+            index
+                .write_wake_order(&order, checksum, SortOrder::Preferred)
+                .unwrap()
+        );
+        let mismatched = Index::load_hibernation(
+            &mut File::open(&database).unwrap(),
+            Some(prepared),
+            None,
+            Some((&order, SortOrder::Name)),
+        )
+        .unwrap();
+        assert!(!mismatched.has_complete_order(SortOrder::Name));
+        assert_eq!(mismatched.entries.len(), count);
+        let load = || {
+            Index::load_hibernation(
+                &mut File::open(&database).unwrap(),
+                Some(prepared),
+                Some(File::open(&database).unwrap()),
+                Some((&order, SortOrder::Preferred)),
+            )
+            .unwrap()
+        };
+        let options = crate::query::SearchOptions {
+            sort: crate::query::SortOrder::Preferred,
+            ..Default::default()
+        };
+        for removals in [0, 1, 128, 129] {
+            let mut valid = load();
+            let before = valid
+                .complete_cached_name_order(SortOrder::Preferred, true)
+                .unwrap();
+            for id in 0..removals {
+                valid.invalidate_entry(id);
+            }
+            let result = crate::query::search(&valid, "", &options, usize::MAX).unwrap();
+            let reference =
+                crate::query::search_reference(&valid, "", &options, usize::MAX).unwrap();
+            assert_eq!(result.ids, reference.ids);
+            assert_eq!(result.total, count - removals);
+            assert_eq!(before.len(), count);
+            if removals == 0 {
+                assert!(Arc::ptr_eq(&before, &result.ids));
+            }
+            if removals <= 128 {
+                assert_eq!(valid.name_order_stats().prefix_len, 0);
+            }
+        }
+
+        let mut valid = load();
+        let old = fixture.0.join("第1.txt");
+        let renamed = fixture.0.join("第1.exe");
+        fs::write(&old, b"test").unwrap();
+        fs::rename(&old, &renamed).unwrap();
+        valid
+            .refresh_paths(&[old, renamed], &fixture.options())
+            .unwrap();
+        let result = crate::query::search(&valid, "", &options, usize::MAX).unwrap();
+        let reference = crate::query::search_reference(&valid, "", &options, usize::MAX).unwrap();
+        assert_eq!(result.ids, reference.ids);
+        assert_eq!(valid.name(result.ids[1] as usize), "第1.exe");
+        assert_eq!(valid.name_order_stats().prefix_len, 0);
+    }
+
+    #[test]
     fn prepared_hibernation_reuses_bounded_growth_and_validates_order_and_checksum() {
         let fixture = Fixture::new();
         for folder in ["left", "right"] {
@@ -3514,8 +4085,14 @@ mod tests {
         let prepared = index.prepare_hibernation().unwrap();
         assert!(prepared < old_len as u64);
         let database = fixture.0.join("hibernation.db");
-        let load =
-            || Index::load_hibernation(&mut File::open(&database).unwrap(), Some(prepared), None);
+        let load = || {
+            Index::load_hibernation(
+                &mut File::open(&database).unwrap(),
+                Some(prepared),
+                None,
+                None,
+            )
+        };
         index.save(&database).unwrap();
         let mut loaded = load().unwrap();
         assert_eq!(
@@ -3571,6 +4148,7 @@ mod tests {
                 &mut File::open(&path).unwrap(),
                 Some(prepared),
                 Some(File::open(&path).unwrap()),
+                None,
             )
         };
         assert_eq!(load().unwrap().stats.files, 1);
@@ -3589,7 +4167,7 @@ mod tests {
         let prepared = index.prepare_hibernation().unwrap();
         let path = fixture.0.join("unreferenced.db");
         let load =
-            || Index::load_hibernation(&mut File::open(&path).unwrap(), Some(prepared), None);
+            || Index::load_hibernation(&mut File::open(&path).unwrap(), Some(prepared), None, None);
         index.names.push_str("/\\\0");
         index.save(&path).unwrap();
         assert_eq!(load().unwrap().name(0), "name.txt");

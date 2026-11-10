@@ -4,6 +4,14 @@ use std::path::{Path, PathBuf};
 
 pub const PRODUCT_NAME: &str = "极搜";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultSort {
+    #[default]
+    Priority,
+    Natural,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -17,6 +25,7 @@ pub struct AppConfig {
     pub match_path: bool,
     pub regex: bool,
     pub chinese_phonetic: bool,
+    pub default_sort: DefaultSort,
     pub background_release_seconds: u64,
     pub tray_release_seconds: u64,
 }
@@ -34,6 +43,7 @@ impl Default for AppConfig {
             match_path: false,
             regex: false,
             chinese_phonetic: true,
+            default_sort: DefaultSort::Priority,
             background_release_seconds: 30,
             tray_release_seconds: 5,
         }
@@ -245,6 +255,7 @@ mod tests {
             roots: vec![dir.path().to_path_buf()],
             regex: true,
             close_to_tray: false,
+            default_sort: DefaultSort::Natural,
             ..Default::default()
         };
         cfg.save(dir.path()).unwrap();
@@ -252,12 +263,17 @@ mod tests {
         assert!(read.regex);
         assert!(!read.close_to_tray);
         assert!(read.chinese_phonetic);
+        assert_eq!(read.default_sort, DefaultSort::Natural);
         let mut disabled = read;
         disabled.chinese_phonetic = false;
         disabled.save(dir.path()).unwrap();
         assert!(!AppConfig::load(dir.path()).unwrap().chinese_phonetic);
         std::fs::write(dir.path().join("settings.json"), b"{}").unwrap();
         assert!(AppConfig::load(dir.path()).unwrap().chinese_phonetic);
+        assert_eq!(
+            AppConfig::load(dir.path()).unwrap().default_sort,
+            DefaultSort::Priority
+        );
         std::fs::write(dir.path().join("settings.json"), b"bad").unwrap();
         assert!(AppConfig::load(dir.path()).is_err());
     }

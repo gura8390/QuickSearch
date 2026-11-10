@@ -4,6 +4,7 @@
 use crate::{
     engine::{Index, ScanOptions},
     ntfs::JournalCursor,
+    query::SortOrder,
     watch::{self, Change, ChangeBatch, ChangeKind, WatchError},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -28,6 +29,25 @@ const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UI_BYTES: usize = 32 * 1024;
 const RPC_TIMEOUT_MS: u32 = 3000;
 const STARTUP_RECEIPT: &str = "startup-snapshot.json";
+const WAKE_NAME_ORDER: &str = "wake-name-order.bin";
+
+pub fn save_wake_name_order(
+    data_dir: &Path,
+    index: &Index,
+    checksum: u64,
+    sort: SortOrder,
+) -> Result<bool> {
+    let (_database_guard, fingerprint) = open_snapshot(&data_dir.join("index.db"))?;
+    ensure!(
+        fingerprint.wire_checksum == checksum,
+        "休眠排序与已保存索引不符"
+    );
+    index.write_wake_order(&data_dir.join(WAKE_NAME_ORDER), checksum, sort)
+}
+
+pub fn discard_wake_name_order(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(WAKE_NAME_ORDER));
+}
 
 fn event_name(pid: u32, nonce: &str) -> String {
     let token: String = nonce.chars().filter(char::is_ascii_hexdigit).collect();
@@ -201,6 +221,8 @@ pub struct SnapshotReceipt {
     pub applied_seq: u64,
     #[serde(default)]
     pub prepared_name_bytes: Option<u64>,
+    #[serde(default)]
+    pub name_order_saved: bool,
     pub ui_state: serde_json::Value,
     pub fast_resume: bool,
     pub reason: Option<String>,
@@ -851,6 +873,7 @@ impl HostFeed {
                     ui_state,
                     full_rebuild,
                     prepared_name_bytes,
+                    name_order_saved,
                 } => {
                     ensure!(
                         serde_json::to_vec(&ui_state)?.len() <= MAX_UI_BYTES,
@@ -876,6 +899,7 @@ impl HostFeed {
                         database,
                         applied_seq: seq,
                         prepared_name_bytes,
+                        name_order_saved,
                         ui_state,
                         fast_resume: fast,
                         reason: s.reason.clone(),
@@ -911,6 +935,8 @@ enum Operation {
         full_rebuild: bool,
         #[serde(default)]
         prepared_name_bytes: Option<u64>,
+        #[serde(default)]
+        name_order_saved: bool,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -1020,6 +1046,7 @@ impl ResumeClient {
         ui_state: serde_json::Value,
         full_rebuild: bool,
         prepared_name_bytes: Option<u64>,
+        name_order_saved: bool,
     ) -> Result<SnapshotReceipt> {
         let mut c = self
             .inner
@@ -1032,6 +1059,7 @@ impl ResumeClient {
             ui_state,
             full_rebuild,
             prepared_name_bytes,
+            name_order_saved,
         })?
         .receipt
         .context("后台未返回休眠收据")
@@ -1105,8 +1133,9 @@ pub struct LoadedHandoff {
 pub fn load_handoff_snapshot(
     client: &ResumeClient,
     options: &ScanOptions,
+    empty_sort: Option<SortOrder>,
 ) -> Result<Option<LoadedHandoff>> {
-    let (path, expected, prepared_name_bytes) = {
+    let (path, expected, prepared_name_bytes, name_order_saved) = {
         let c = client
             .inner
             .lock()
@@ -1131,6 +1160,7 @@ pub fn load_handoff_snapshot(
             c.data_dir.join("index.db"),
             receipt.database.clone(),
             receipt.prepared_name_bytes,
+            receipt.name_order_saved,
         )
     };
     let (mut guard, actual) = open_snapshot(&path)?;
@@ -1140,8 +1170,17 @@ pub fn load_handoff_snapshot(
         .and_then(|dir| read_startup_receipt(dir, options).ok().flatten())
         .filter(|receipt| receipt.database == actual)
         .map_or_else(Vec::new, |receipt| receipt.cursors);
-    let index = load_pinned_index(&path, &mut guard, &expected, prepared_name_bytes)
-        .context("休眠索引验证失败")?;
+    let order_path = path.with_file_name(WAKE_NAME_ORDER);
+    let index = load_pinned_index(
+        &path,
+        &mut guard,
+        &expected,
+        prepared_name_bytes,
+        empty_sort
+            .filter(|_| name_order_saved)
+            .map(|sort| (order_path.as_path(), sort)),
+    )
+    .context("休眠索引验证失败")?;
     Ok(Some(LoadedHandoff {
         index,
         startup_cursors,
@@ -1154,6 +1193,7 @@ fn load_pinned_index(
     guard: &mut File,
     expected: &DatabaseFingerprint,
     prepared_name_bytes: Option<u64>,
+    order: Option<(&Path, SortOrder)>,
 ) -> Result<Index> {
     guard.rewind()?;
     // A Windows guard opened with read sharing blocks writes and replacement.
@@ -1169,7 +1209,7 @@ fn load_pinned_index(
     } else {
         None
     };
-    Index::load_hibernation(guard, prepared_name_bytes, verifier)
+    Index::load_hibernation(guard, prepared_name_bytes, verifier, order)
 }
 
 fn read_startup_receipt(data_dir: &Path, options: &ScanOptions) -> Result<Option<StartupReceipt>> {
@@ -1230,8 +1270,14 @@ pub fn load_startup_snapshot(
     let path = data_dir.join("index.db");
     let (mut guard, actual) = open_snapshot(&path)?;
     ensure!(actual == receipt.database, "启动快照文件与收据不符");
-    let index = load_pinned_index(&path, &mut guard, &actual, receipt.prepared_name_bytes)
-        .context("启动快照验证失败")?;
+    let index = load_pinned_index(
+        &path,
+        &mut guard,
+        &actual,
+        receipt.prepared_name_bytes,
+        None,
+    )
+    .context("启动快照验证失败")?;
     ensure!(index.stats.errors == 0, "启动快照含索引诊断错误");
     Ok(Some(DurableSnapshot {
         index,
@@ -1804,6 +1850,33 @@ mod tests {
             assert_eq!(WirePath::encode(&p).decode().unwrap(), p);
         }
     }
+    #[test]
+    fn older_handoff_messages_do_not_opt_in_to_name_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.db");
+        Index::empty().save(&path).unwrap();
+        let (_guard, database) = open_snapshot(&path).unwrap();
+        let operation: Operation = serde_json::from_value(serde_json::json!({
+            "op":"Commit", "seq":0, "database":&database,
+            "ui_state":null, "full_rebuild":false, "prepared_name_bytes":0,
+        }))
+        .unwrap();
+        assert!(matches!(
+            operation,
+            Operation::Commit {
+                name_order_saved: false,
+                ..
+            }
+        ));
+        let receipt: SnapshotReceipt = serde_json::from_value(serde_json::json!({
+            "schema":"wanwu.preview-resume.v1", "host":{"pid":1,"created":2},
+            "nonce":"test", "scope_key":"scope", "database":database, "applied_seq":0,
+            "prepared_name_bytes":0, "ui_state":null, "fast_resume":true, "reason":null,
+        }))
+        .unwrap();
+        assert!(receipt.fast_resume && !receipt.name_order_saved);
+    }
+
     #[test]
     fn snapshot_fingerprint_detects_replacement_trailer_and_length_changes() {
         let temp = tempfile::tempdir().unwrap();

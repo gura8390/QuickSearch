@@ -1,7 +1,7 @@
 //! A documented subset of Everything search syntax over our independent index.
 //! `modified` is Unix time in seconds. Directory sizes are not synthesized.
 use crate::{
-    engine::Index,
+    engine::{ATTR_APPLICATION_ENTRY, Index},
     phonetic::{PhoneticPattern, PhoneticScratch},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -43,7 +43,7 @@ pub struct SearchOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
-    /// Immutable IDs; a complete empty Name result may share the index's
+    /// Immutable IDs; a complete empty name-sorted result may share the index's
     /// clean order. Serialized JSON remains the same array of integer IDs.
     pub ids: Arc<Vec<u32>>,
     pub total: usize,
@@ -955,22 +955,6 @@ fn has_modified_predicate(expression: &Expr) -> bool {
     }
 }
 
-fn has_text_predicate(expression: &Expr) -> bool {
-    match expression {
-        Expr::Term(Term::Text(Target::Name | Target::FullPath, _)) => true,
-        Expr::And(items) | Expr::Or(items) => items.iter().any(has_text_predicate),
-        _ => false,
-    }
-}
-
-fn effective_sort(expression: &Expr, options: &SearchOptions) -> SearchOptions {
-    let mut options = options.clone();
-    if options.sort == SortOrder::Preferred && !has_text_predicate(expression) {
-        options.sort = SortOrder::Name;
-    }
-    options
-}
-
 struct Candidate<'a> {
     index: &'a Index,
     names: &'a str,
@@ -1102,7 +1086,7 @@ fn entry_name<'a>(index: &Index, names: &'a str, id: usize) -> &'a str {
 }
 
 fn name_parts(name: &str, attributes: u32) -> (&str, &str) {
-    if attributes & DIRECTORY == 0
+    if attributes & (DIRECTORY | ATTR_APPLICATION_ENTRY) == 0
         && let Some((stem, extension)) = name.rsplit_once('.')
         && !stem.is_empty()
         && !extension.is_empty()
@@ -1113,10 +1097,15 @@ fn name_parts(name: &str, attributes: u32) -> (&str, &str) {
     }
 }
 
-fn result_kind(extension: &str, attributes: u32) -> u8 {
+pub(crate) fn result_sort_group(index: &Index, id: usize) -> usize {
+    let attributes = index.entries[id].attributes;
     if attributes & DIRECTORY != 0 {
         return 3;
     }
+    if attributes & ATTR_APPLICATION_ENTRY != 0 {
+        return 0;
+    }
+    let extension = index.name(id).rsplit_once('.').map_or("", |(_, ext)| ext);
     let mut lower = [0; 8];
     let Some(lower) = lower.get_mut(..extension.len()) else {
         return 2;
@@ -1168,61 +1157,51 @@ fn natural_unicode_cmp(left: &str, right: &str) -> Ordering {
     }
 }
 
+fn significant_digits(text: &str) -> (&str, &str) {
+    let end = text
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, tail) = text.split_at(end);
+    (digits.trim_start_matches('0'), tail)
+}
+
 fn natural_cmp(mut left: &str, mut right: &str) -> Ordering {
     if left == right {
         return Ordering::Equal;
     }
-    loop {
-        let (Some(&a), Some(&b)) = (left.as_bytes().first(), right.as_bytes().first()) else {
-            return left.len().cmp(&right.len());
-        };
-        if a.is_ascii_digit() && b.is_ascii_digit() {
-            let length = |s: &str| {
-                s.bytes()
-                    .position(|byte| !byte.is_ascii_digit())
-                    .unwrap_or(s.len())
-            };
-            let (a, a_rest) = left.split_at(length(left));
-            let (b, b_rest) = right.split_at(length(right));
-            let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
-            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
-            if order.is_ne() {
-                return order;
+    'runs: loop {
+        for (offset, (&a, &b)) in left.as_bytes().iter().zip(right.as_bytes()).enumerate() {
+            if a.is_ascii_digit() && b.is_ascii_digit() {
+                let (a, a_tail) = significant_digits(&left[offset..]);
+                let (b, b_tail) = significant_digits(&right[offset..]);
+                let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+                if order.is_ne() {
+                    return order;
+                }
+                (left, right) = (a_tail, b_tail);
+                continue 'runs;
             }
-            (left, right) = (a_rest, b_rest);
-        } else if a.is_ascii() && b.is_ascii() {
+            if !a.is_ascii() || !b.is_ascii() {
+                return natural_unicode_cmp(&left[offset..], &right[offset..]);
+            }
             let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
             if order.is_ne() {
                 return order;
             }
-            (left, right) = (&left[1..], &right[1..]);
-        } else {
-            return natural_unicode_cmp(left, right);
         }
+        return left.len().cmp(&right.len());
     }
 }
 
-fn compare_names(index: &Index, names: &str, a: usize, b: usize, preferred: bool) -> Ordering {
+fn compare_names(index: &Index, names: &str, a: usize, b: usize) -> Ordering {
     let (left, right) = (&index.entries[a], &index.entries[b]);
     let (left_name, right_name) = (entry_name(index, names, a), entry_name(index, names, b));
-    let (left_stem, left_ext) = name_parts(left_name, left.attributes);
-    let (right_stem, right_ext) = name_parts(right_name, right.attributes);
-    let stem = || natural_cmp(left_stem, right_stem);
-    let newest = || right.modified.cmp(&left.modified);
-    let kinds =
-        || result_kind(left_ext, left.attributes).cmp(&result_kind(right_ext, right.attributes));
-    let ordering = if preferred {
-        kinds().then_with(|| {
-            if left.attributes & DIRECTORY != 0 {
-                newest().then_with(stem)
-            } else {
-                stem().then_with(newest)
-            }
-        })
-    } else {
-        stem().then_with(kinds).then_with(newest)
-    };
-    ordering.then_with(|| insensitive_cmp(left_name, right_name))
+    let (left_stem, _) = name_parts(left_name, left.attributes);
+    let (right_stem, _) = name_parts(right_name, right.attributes);
+    natural_cmp(left_stem, right_stem)
+        .then_with(|| right.modified.cmp(&left.modified))
+        .then_with(|| insensitive_cmp(left_name, right_name))
 }
 
 fn path_chars<'a>(index: &'a Index, names: &'a str, id: usize) -> impl Iterator<Item = char> + 'a {
@@ -1240,9 +1219,30 @@ fn path_chars<'a>(index: &'a Index, names: &'a str, id: usize) -> impl Iterator<
 
 fn compare_ids(index: &Index, names: &str, left: u32, right: u32, sort: SortOrder) -> Ordering {
     let (a, b) = (left as usize, right as usize);
+    if sort == SortOrder::Preferred {
+        let group_order = result_sort_group(index, a).cmp(&result_sort_group(index, b));
+        if group_order.is_ne() {
+            return group_order;
+        }
+    }
     let ordering = match sort {
         SortOrder::Name | SortOrder::Preferred => {
-            compare_names(index, names, a, b, sort == SortOrder::Preferred)
+            let (left_entry, right_entry) = (&index.entries[a], &index.entries[b]);
+            if left_entry.name_start == right_entry.name_start
+                && left_entry.name_len == right_entry.name_len
+                && (left_entry.attributes ^ right_entry.attributes)
+                    & (DIRECTORY | ATTR_APPLICATION_ENTRY)
+                    == 0
+            {
+                // Identical names with the same stem rules tie on name.
+                // The complete order still compares newest, parent and ID.
+                return right_entry
+                    .modified
+                    .cmp(&left_entry.modified)
+                    .then_with(|| insensitive_cmp(index.parent_path(a), index.parent_path(b)))
+                    .then_with(|| left.cmp(&right));
+            }
+            compare_names(index, names, a, b)
         }
         SortOrder::Path => path_chars(index, names, a)
             .flat_map(char::to_lowercase)
@@ -1269,44 +1269,60 @@ pub(crate) fn compare_name_ids(index: &Index, left: u32, right: u32) -> Ordering
     compare_ids(index, index.names.as_str(), left, right, SortOrder::Name)
 }
 
-// A digit marker keeps its position among non-digits and makes any two
-// numeric runs with the same preceding text defer to the full comparator.
+// Each numeric token starts at '0' relative to non-digits, then stores
+// significant length followed by significant digits. Truncation can only
+// make keys collide. A long run saturates length and ends the key early.
 pub(crate) fn name_prefix_key(name: &str, attributes: u32) -> u64 {
     stem_prefix_key(name_parts(name, attributes).0)
 }
 
 fn stem_prefix_key(name: &str) -> u64 {
-    // Only the bytes capable of contributing to this key need the ASCII test.
-    // ASCII after/before Unicode is not approximated: a non-ASCII byte in the
-    // first eight raw bytes keeps the original scalar-lowercase path below.
-    let head = &name.as_bytes()[..name.len().min(8)];
+    let mut prefix = [0u8; 8];
+    let head = &name.as_bytes()[..name.len().min(prefix.len())];
+    let mut used = 0;
     if head.is_ascii() {
-        let mut prefix = [0u8; 8];
-        let take = head
+        used = head
             .iter()
             .position(u8::is_ascii_digit)
             .unwrap_or(head.len());
-        prefix[..take].copy_from_slice(&head[..take]);
-        if take < head.len() {
-            prefix[take] = b'0';
-        }
+        prefix[..used].copy_from_slice(&head[..used]);
         prefix.make_ascii_lowercase();
-        return u64::from_be_bytes(prefix);
-    }
-    let mut prefix = [0u8; 8];
-    let mut used = 0usize;
-    for ch in name.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_digit() {
-            prefix[used] = b'0';
-            break;
+        if used == head.len() {
+            return u64::from_be_bytes(prefix);
         }
-        let mut bytes = [0u8; 4];
-        let encoded = ch.encode_utf8(&mut bytes).as_bytes();
-        let take = encoded.len().min(prefix.len() - used);
-        prefix[used..used + take].copy_from_slice(&encoded[..take]);
-        used += take;
-        if used == prefix.len() {
-            break;
+    }
+    let mut remaining = &name[used..];
+    while used < prefix.len() && !remaining.is_empty() {
+        if remaining.as_bytes()[0].is_ascii_digit() {
+            prefix[used] = b'0';
+            used += 1;
+            if used == prefix.len() {
+                break;
+            }
+            let (digits, tail) = significant_digits(remaining);
+            prefix[used] = (digits.len() + 1).min(u8::MAX as usize) as u8;
+            used += 1;
+            if digits.len() >= (u8::MAX - 1) as usize {
+                break;
+            }
+            let take = digits.len().min(prefix.len() - used);
+            prefix[used..used + take].copy_from_slice(&digits.as_bytes()[..take]);
+            used += take;
+            remaining = tail;
+        } else {
+            let mut chars = remaining.chars();
+            let ch = chars.next().expect("剩余名称非空");
+            remaining = chars.as_str();
+            for folded in ch.to_lowercase() {
+                let mut bytes = [0u8; 4];
+                let folded = folded.encode_utf8(&mut bytes).as_bytes();
+                let take = folded.len().min(prefix.len() - used);
+                prefix[used..used + take].copy_from_slice(&folded[..take]);
+                used += take;
+                if used == prefix.len() {
+                    break;
+                }
+            }
         }
     }
     u64::from_be_bytes(prefix)
@@ -1325,6 +1341,31 @@ pub(crate) fn compare_name_ids_keyed(
         }
     }
     compare_name_ids(index, left, right)
+}
+
+fn query_name_prefix_keys(index: &Index, sort: SortOrder) -> Option<&[u64]> {
+    match sort {
+        SortOrder::Name => index.name_prefix_keys(),
+        SortOrder::Preferred => index.existing_name_prefix_keys(),
+        _ => None,
+    }
+}
+
+pub(crate) fn compare_ordered_name_ids(
+    index: &Index,
+    keys: Option<&[u64]>,
+    left: u32,
+    right: u32,
+    sort: SortOrder,
+) -> Ordering {
+    if sort == SortOrder::Preferred {
+        let group_order =
+            result_sort_group(index, left as usize).cmp(&result_sort_group(index, right as usize));
+        if group_order.is_ne() {
+            return group_order;
+        }
+    }
+    compare_name_ids_keyed(index, keys, left, right)
 }
 
 // A bounded maximum heap of result IDs. The largest selected item is the root;
@@ -1388,8 +1429,7 @@ pub fn search_reference(
 ) -> Result<SearchResult> {
     let started = Instant::now();
     let expression = parse_expression(index, text, options)?;
-    let options = effective_sort(&expression, options);
-    search_reference_parsed(index, expression, &options, limit, started)
+    search_reference_parsed(index, expression, options, limit, started)
 }
 
 fn search_reference_parsed(
@@ -1507,7 +1547,7 @@ pub fn search_with_exe_scope(
     // is sorted or warmed during database loading or the ready handshake.
     let started = Instant::now();
     let mut expression = parse_expression(index, text, options)?;
-    let mut options = effective_sort(&expression, options);
+    let mut options = options.clone();
     if !matches!(scope, ExeScope::Any) {
         options.files_only = true;
         let exe = Expr::Term(Term::AsciiExtension {
@@ -1615,6 +1655,16 @@ fn search_general(
     limit: usize,
     started: Instant,
 ) -> Result<SearchResult> {
+    let live = (index.stats.files + index.stats.folders) as usize;
+    if complete_empty_name_result(&expression, options, limit, live)
+        && let Some(ids) = index.reconcile_verified_wake_order(options.sort)?
+    {
+        return Ok(SearchResult {
+            ids,
+            total: live,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
     if let Some(pool) = crate::parallel::pool(index.entries.len()) {
         if options.sort == SortOrder::Name
             && (1..=MAX_TYPED_PREFIX).contains(&limit)
@@ -1637,12 +1687,18 @@ fn search_general(
         return pool.install(|| search_parallel(index, expression, options, limit, started));
     }
     const SPARSE_LIMIT: usize = 4096;
-    if options.sort != SortOrder::Name || limit == 0 || index.entries.len() < 8192 {
+    if !matches!(options.sort, SortOrder::Name | SortOrder::Preferred)
+        || limit == 0
+        || index.entries.len() < 8192
+        || (options.sort == SortOrder::Preferred
+            && !complete_empty_name_result(&expression, options, limit, live)
+            && !index.has_complete_order(options.sort))
+    {
         return search_reference_parsed(index, expression, options, limit, started);
     }
     prepare_directory_predicates(&mut expression, index, &mut (16 * 1024 * 1024))?;
     let names = index.names.as_str();
-    let compare = |a, b| compare_name_ids(index, a, b);
+    let compare = |keys, a, b| compare_ordered_name_ids(index, keys, a, b, options.sort);
     let mut sparse = Vec::with_capacity(SPARSE_LIMIT);
     let mut bitmap: Option<Vec<u64>> = None;
     let mut total = 0usize;
@@ -1690,7 +1746,8 @@ fn search_general(
         }
     }
     let ids = if let Some(words) = bitmap {
-        let order = index.name_order_snapshot()?;
+        let order = index.complete_order_snapshot(options.sort)?;
+        let keys = index.existing_name_prefix_keys();
         let matched = |id: u32| {
             words
                 .get(id as usize / 64)
@@ -1715,7 +1772,7 @@ fn search_general(
             .copied()
             .filter(|id| matched(*id))
             .collect();
-        dirty.sort_unstable_by(|a, b| compare(*a, *b));
+        dirty.sort_unstable_by(|a, b| compare(keys, *a, *b));
         dirty.dedup();
         let mut base = order
             .base
@@ -1728,7 +1785,7 @@ fn search_general(
         let mut result = Vec::with_capacity(wanted);
         while result.len() < wanted {
             let next = match (base.peek(), delta.peek()) {
-                (Some(a), Some(b)) if compare(*a, *b).is_le() => base.next(),
+                (Some(a), Some(b)) if compare(keys, *a, *b).is_le() => base.next(),
                 (Some(_), Some(_)) => delta.next(),
                 (Some(_), None) => base.next(),
                 (None, Some(_)) => delta.next(),
@@ -1743,7 +1800,7 @@ fn search_general(
         }
         let result = Arc::new(result);
         if complete_empty_name_result(&expression, options, limit, total) && result.len() == total {
-            // The merged IDs already are the exact complete Name order. This
+            // The merged IDs already are in the exact requested order. This
             // optional cache commit shares their allocation, never copies it.
             // Allocation failure or a racing cache change leaves a correct
             // result usable and keeps the previous cache intact.
@@ -1751,7 +1808,8 @@ fn search_general(
         }
         result
     } else {
-        sparse.sort_unstable_by(|a, b| compare(*a, *b));
+        let keys = index.existing_name_prefix_keys();
+        sparse.sort_unstable_by(|a, b| compare(keys, *a, *b));
         sparse.truncate(limit);
         Arc::new(sparse)
     };
@@ -1779,7 +1837,7 @@ fn search_parallel(
     }
     let cap = limit.min(index.entries.len());
     if complete_empty_name_result(&expression, options, cap, index.entries.len())
-        && !index.has_name_order()
+        && !index.has_complete_order(options.sort)
     {
         // Every live entry matches. Validate the source before the cold sort,
         // then share its new immutable order without a redundant bitmap and
@@ -1802,7 +1860,7 @@ fn search_parallel(
                 Ok::<_, anyhow::Error>(total)
             })
             .try_reduce(|| 0usize, |left, right| Ok(left + right))?;
-        let order = index.name_order_snapshot()?;
+        let order = index.complete_order_snapshot(options.sort)?;
         if order.dirty_ids.is_empty() && order.base.len() == total {
             return Ok(SearchResult {
                 ids: order.base,
@@ -1818,9 +1876,10 @@ fn search_parallel(
     // A cold bounded request needs only K results, not an N-entry sorted
     // index. Each disjoint chunk keeps its exact top K; their union contains
     // the global top K under the same total ordering as search_reference.
-    let (ids, total) = if options.sort != SortOrder::Name
+    let (ids, total) = if !matches!(options.sort, SortOrder::Name | SortOrder::Preferred)
         || cap == 0
-        || (cap < index.entries.len() && !index.has_name_order())
+        || ((cap < index.entries.len() || options.sort == SortOrder::Preferred)
+            && !index.has_complete_order(options.sort))
     {
         let (ids, total) = parallel_top_k(index, &expression, options, cap, name_filter)?;
         (Arc::new(ids), total)
@@ -1982,14 +2041,58 @@ fn add_top_k(
     if ids.len() < cap {
         ids.push(id);
         if bounded && ids.len() == cap {
-            for root in (0..ids.len() / 2).rev() {
-                heap_sift_down(ids, root, compare);
-            }
+            heapify(ids, compare);
         }
     } else if compare(id, ids[0]).is_lt() {
         ids[0] = id;
         heap_sift_down(ids, 0, compare);
     }
+}
+
+fn heapify(ids: &mut [u32], compare: &impl Fn(u32, u32) -> Ordering) {
+    for root in (0..ids.len() / 2).rev() {
+        heap_sift_down(ids, root, compare);
+    }
+}
+
+// Each chunk keeps the exact first K candidates, and each local min-heap
+// exposes its next candidate. The head heap tracks one row per nonempty
+// chunk, so the coordinator compares only entries needed to emit K rows.
+fn merge_top_k_heaps(
+    mut chunks: Vec<(Vec<u32>, usize)>,
+    wanted: usize,
+    compare: impl Fn(u32, u32) -> Ordering,
+) -> Vec<u32> {
+    let mut heads: Vec<u32> = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, (ids, _))| (!ids.is_empty()).then_some(slot as u32))
+        .collect();
+    let reverse = |a, b| compare(b, a);
+    let by_head = |chunks: &[(Vec<u32>, usize)], a: u32, b: u32| {
+        reverse(chunks[a as usize].0[0], chunks[b as usize].0[0])
+    };
+    heapify(&mut heads, &|a, b| by_head(&chunks, a, b));
+    let mut output = Vec::with_capacity(wanted);
+    while output.len() < wanted {
+        let Some(&slot) = heads.first() else {
+            break;
+        };
+        let local = &mut chunks[slot as usize].0;
+        output.push(local.swap_remove(0));
+        if output.len() == wanted {
+            break;
+        }
+        if local.is_empty() {
+            heads.swap_remove(0);
+        } else {
+            heap_sift_down(local, 0, &reverse);
+        }
+        if !heads.is_empty() {
+            heap_sift_down(&mut heads, 0, &|a, b| by_head(&chunks, a, b));
+        }
+    }
+    output
 }
 
 fn finalize_top_k(ids: &mut Vec<u32>, cap: usize, compare: impl Fn(u32, u32) -> Ordering + Sync) {
@@ -2063,20 +2166,26 @@ fn parallel_top_k(
     cap: usize,
     name_filter: Option<NameFilter<'_>>,
 ) -> Result<(Vec<u32>, usize)> {
+    const MAX_MERGE_TOP_K: usize = 1024;
     // Limit matching tasks, not process threads: key construction and sorting
     // still use the dedicated pool's full worker allowance.
     let chunk_len = index
         .entries
         .len()
         .div_ceil(crate::parallel::scan_tasks_for(index.entries.len()));
-    let keys = if options.sort == SortOrder::Name && cap != 0 {
-        index.name_prefix_keys()
+    let merge_heaps = options.sort == SortOrder::Name
+        && (1..=MAX_MERGE_TOP_K).contains(&cap)
+        && cap < index.entries.len()
+        && index.entries.len().div_ceil(chunk_len) >= 8;
+    let name_sort = matches!(options.sort, SortOrder::Name | SortOrder::Preferred);
+    let keys = if cap != 0 {
+        query_name_prefix_keys(index, options.sort)
     } else {
         None
     };
     let compare = |a, b| {
-        if options.sort == SortOrder::Name {
-            compare_name_ids_keyed(index, keys, a, b)
+        if name_sort {
+            compare_ordered_name_ids(index, keys, a, b, options.sort)
         } else {
             compare_ids(index, index.names.as_str(), a, b, options.sort)
         }
@@ -2119,11 +2228,17 @@ fn parallel_top_k(
                 // Preserve a plain Range loop for every ineligible term.
                 (begin..end).try_for_each(visit)?;
             }
+            if merge_heaps {
+                heapify(&mut ids, &|a, b| compare(b, a));
+            }
             Ok((ids, total))
         })
         .collect();
     let chunks = chunks?;
     let total = chunks.iter().map(|(_, count)| count).sum();
+    if merge_heaps {
+        return Ok((merge_top_k_heaps(chunks, cap.min(total), compare), total));
+    }
     let retained = chunks.iter().map(|(ids, _)| ids.len()).sum();
     let mut ids = Vec::with_capacity(retained);
     for (mut local, _) in chunks {
@@ -2199,15 +2314,17 @@ fn parallel_name_order(
         // A zero- or one-row result needs no comparisons. Avoid building a
         // prefix for every indexed name just to display this first result.
         if ids.len() > 1 {
-            let keys = index.name_prefix_keys();
-            ids.sort_unstable_by(|a, b| compare_name_ids_keyed(index, keys, *a, *b));
+            let keys = query_name_prefix_keys(index, options.sort);
+            ids.sort_unstable_by(|a, b| {
+                compare_ordered_name_ids(index, keys, *a, *b, options.sort)
+            });
         }
         ids.truncate(cap);
         return Ok((Arc::new(ids), total));
     }
-    let keys = index.name_prefix_keys();
-    let compare = |a, b| compare_name_ids_keyed(index, keys, a, b);
-    let order = index.name_order_snapshot()?;
+    let order = index.complete_order_snapshot(options.sort)?;
+    let keys = query_name_prefix_keys(index, options.sort);
+    let compare = |a, b| compare_ordered_name_ids(index, keys, a, b, options.sort);
     // checked_candidate sets these bits only for live, validated IDs; the
     // shared Index cannot change during the sorted pass.
     let matched = |id: u32| {
@@ -2266,13 +2383,13 @@ fn complete_empty_name_result(
     total: usize,
 ) -> bool {
     matches!(expression, Expr::All)
-        && options.sort == SortOrder::Name
+        && matches!(options.sort, SortOrder::Name | SortOrder::Preferred)
         && !options.files_only
         && !options.folders_only
         && cap >= total
 }
 
-/// The normal result Vec and a clean full Name order contain the same IDs for
+/// The normal result Vec and a clean full order contain the same IDs for
 /// an unfiltered empty query. Keep the full bitmap/live validation, then share
 /// only the immutable base allocation. Do not retain the snapshot's dirty
 /// buffers: a long-lived UI reference to them would make watch updates copy.
@@ -2346,25 +2463,35 @@ mod tests {
     }
 
     #[test]
-    fn ascii_prefix_fast_path_matches_folded_prefix_until_first_digit() {
+    fn prefix_fast_path_matches_folded_numeric_tokens() {
         fn folded_reference(name: &str) -> u64 {
-            let mut prefix = [0u8; 8];
-            let mut used = 0usize;
-            for ch in name.chars().flat_map(char::to_lowercase) {
-                if ch.is_ascii_digit() {
-                    prefix[used] = b'0';
-                    break;
-                }
-                let mut bytes = [0u8; 4];
-                let encoded = ch.encode_utf8(&mut bytes).as_bytes();
-                let take = encoded.len().min(prefix.len() - used);
-                prefix[used..used + take].copy_from_slice(&encoded[..take]);
-                used += take;
-                if used == prefix.len() {
-                    break;
+            let folded: String = name.chars().flat_map(char::to_lowercase).collect();
+            let mut bytes = Vec::new();
+            let mut remaining = folded.as_bytes();
+            while let Some(&first) = remaining.first() {
+                if first.is_ascii_digit() {
+                    let len = remaining
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_digit())
+                        .count();
+                    let run = &remaining[..len];
+                    let start = run.iter().position(|&digit| digit != b'0').unwrap_or(len);
+                    let digits = &run[start..];
+                    bytes.push(b'0');
+                    let marker = u8::try_from(digits.len() + 1).unwrap_or(u8::MAX);
+                    bytes.push(marker);
+                    if marker == u8::MAX {
+                        break;
+                    }
+                    bytes.extend_from_slice(digits);
+                    remaining = &remaining[len..];
+                } else {
+                    bytes.push(first);
+                    remaining = &remaining[1..];
                 }
             }
-            u64::from_be_bytes(prefix)
+            bytes.resize(8, 0);
+            u64::from_be_bytes(bytes.try_into().unwrap())
         }
 
         let check = |name: &str| {
@@ -2427,6 +2554,28 @@ mod tests {
             stem_prefix_key("ABCDEFGHİ"),
             u64::from_be_bytes(*b"abcdefgh")
         );
+    }
+
+    #[test]
+    fn top_k_heap_merge_preserves_order_when_chunks_run_out() {
+        for descending in [false, true] {
+            let compare = |a: u32, b: u32| if descending { b.cmp(&a) } else { a.cmp(&b) };
+            let mut all = vec![7, 9, 3, 8, 2, 1, 4, 6, 5];
+            all.sort_unstable_by(|&a, &b| compare(a, b));
+            for wanted in [0, 1, 3, 7, 9] {
+                let mut chunks = vec![
+                    (vec![7, 9, 3], 3),
+                    (vec![], 0),
+                    (vec![8], 1),
+                    (vec![2, 1, 4, 6], 4),
+                    (vec![5], 1),
+                ];
+                for (ids, _) in &mut chunks {
+                    heapify(ids, &|a, b| compare(b, a));
+                }
+                assert_eq!(merge_top_k_heaps(chunks, wanted, compare), all[..wanted]);
+            }
+        }
     }
 
     fn gram_fixture() -> Index {
@@ -2592,7 +2741,7 @@ mod tests {
             assert_matches_reference(&index, text, &default_options, 1).total,
             50_018
         );
-        assert!(!index.has_name_order());
+        assert!(!index.has_complete_order(SortOrder::Name));
     }
 
     fn assert_shares_name_base(index: &Index, result: &SearchResult) {
@@ -2730,7 +2879,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first.ids, &second.ids));
         assert_eq!(index.name(first.ids[0] as usize), "a-folder");
         assert_eq!(all.total, count + 1);
-        assert!(!index.has_name_order());
+        assert!(!index.has_complete_order(SortOrder::Name));
         assert!(index.name_order_stats().typed_prefix_capacity_bytes <= MAX_TYPED_PREFIX * 12);
 
         std::fs::write(&ordinary_file, b"metadata changes only").unwrap();
@@ -3569,6 +3718,31 @@ mod tests {
             "i\u{307}",
             "İAAAAAAx",
             "i\u{307}aaaaaay",
+            "0",
+            "00",
+            "000a",
+            "01",
+            "001a01",
+            "1a2",
+            "1a02",
+            "1a10",
+            "10",
+            "0010",
+            "9",
+            "12345678901234",
+            "12345678901235",
+            "abcdef9",
+            "abcdef99",
+            "abcdef010",
+            "abcdefgh00",
+            "abcdefghi",
+            "İ02a",
+            "i\u{307}2a",
+            "中0",
+            "中010",
+            "中11",
+            "文2文3",
+            "文2文10",
             "ΟΣ",
             "Οσ",
             "Ος",
@@ -3596,9 +3770,14 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
+        for len in [252, 253, 254, 255, 256, 1000] {
+            cases.push(format!("a{}z", "9".repeat(len)));
+            cases.push(format!("a{}z", "1".repeat(len)));
+            cases.push(format!("a{}1z", "0".repeat(len)));
+        }
         let alphabet = [
             'a', 'A', 'z', 'Z', 'İ', 'I', 'Σ', 'ς', 'σ', '𐐀', '𐐨', 'ß', 'ẞ', 'K', 'K', 'ſ', 'S',
-            '文', '😀', '\u{307}', 'É', 'é',
+            '文', '😀', '\u{307}', 'É', 'é', '0', '1', '8', '9',
         ];
         let mut state = 0x482c_13c1_ba89_62a7u64;
         for _ in 0..512 {
@@ -3646,10 +3825,8 @@ mod tests {
                     .name(right)
                     .strip_suffix(".txt")
                     .unwrap_or(index.name(right));
-                let expected_primary = left_stem
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .cmp(right_stem.chars().flat_map(char::to_lowercase));
+                let expected_primary = natural_unicode_cmp(left_stem, right_stem);
+                assert_eq!(natural_cmp(left_stem, right_stem), expected_primary);
                 let prefix_order = keys[left].cmp(&keys[right]);
                 if prefix_order.is_ne() {
                     assert_eq!(
@@ -3683,6 +3860,9 @@ mod tests {
             ("项目1.url", 0, 100),
             ("项目10", DIRECTORY, 100),
             ("项目2", DIRECTORY, 99),
+            (".EXE", 0, 0),
+            (".PDF", 0, 0),
+            (".gitignore", 0, 0),
         ];
         let mut index = Index::empty();
         index.directories =
@@ -3703,33 +3883,115 @@ mod tests {
             sort: SortOrder::Preferred,
             ..Default::default()
         };
+        for (text, expected) in [
+            ("项目", &[2, 1, 0, 3, 4, 6, 5][..]),
+            ("", &[7, 2, 1, 0, 8, 3, 9, 4, 6, 5]),
+            ("!absent", &[7, 2, 1, 0, 8, 3, 9, 4, 6, 5]),
+            ("file: | folder:", &[7, 2, 1, 0, 8, 3, 9, 4, 6, 5]),
+            ("file:", &[7, 2, 1, 0, 8, 3, 9, 4]),
+            ("size:0", &[7, 2, 1, 0, 8, 3, 9, 4]),
+            ("ext:exe", &[7, 2, 1, 0]),
+            ("folder:", &[6, 5]),
+        ] {
+            for limit in [1, 4, usize::MAX] {
+                let result = assert_matches_reference(&index, text, &options, limit);
+                assert_eq!(
+                    result.ids.as_slice(),
+                    &expected[..limit.min(expected.len())],
+                    "{text}"
+                );
+            }
+        }
+        let name = SearchOptions {
+            sort: SortOrder::Name,
+            ..options
+        };
         assert_eq!(
-            search(&index, "项目", &options, usize::MAX)
-                .unwrap()
+            assert_matches_reference(&index, "", &name, usize::MAX)
                 .ids
                 .as_slice(),
-            &[2, 1, 0, 3, 4, 5, 6]
-        );
-        assert_eq!(
-            search(&index, "", &options, usize::MAX)
-                .unwrap()
-                .ids
-                .as_slice(),
-            &[4, 2, 1, 3, 6, 0, 5]
-        );
-        assert_eq!(
-            search(&index, "folder:", &options, usize::MAX)
-                .unwrap()
-                .ids
-                .as_slice(),
-            &[6, 5]
+            &[7, 9, 8, 4, 6, 3, 2, 1, 5, 0]
         );
         assert_eq!(natural_cmp("项目02", "项目2"), Ordering::Equal);
         assert!(natural_cmp("x1234567890123456789012345", "x999999999999999999999999").is_gt());
         assert!(natural_cmp("x11a", "x112").is_lt());
-        assert_eq!(stem_prefix_key("x11a"), stem_prefix_key("x112"));
+        assert!(stem_prefix_key("x11a") < stem_prefix_key("x112"));
         assert_eq!(name_parts(".gitignore", 0).0, ".gitignore");
         assert_eq!(name_parts("项目2.副本", DIRECTORY).0, "项目2.副本");
+    }
+
+    #[test]
+    fn catalog_titles_keep_dots_in_natural_names_and_share_application_group() {
+        let index = Index::from_application_entries(
+            ["Tool 2.10", "Tool 2.2", "Tool 10.EXE", "Tool 20"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, name)| (name.to_owned(), format!("shell:AppsFolder\\\\{id}"))),
+        )
+        .unwrap();
+        for id in 0..index.entries.len() {
+            assert_eq!(result_sort_group(&index, id), 0);
+        }
+        for sort in [SortOrder::Name, SortOrder::Preferred] {
+            let options = SearchOptions {
+                sort,
+                ..Default::default()
+            };
+            for text in ["", "file:", "Tool"] {
+                assert_eq!(
+                    assert_matches_reference(&index, text, &options, usize::MAX)
+                        .ids
+                        .as_slice(),
+                    &[1, 0, 2, 3],
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn complete_parallel_cache_switches_between_name_and_preferred_orders() {
+        let mut index = gram_fixture();
+        let application = index.entries.len() as u32;
+        for (name, attributes) in [("zz.exe", 0), ("ab.bin", 0), ("aa", DIRECTORY)] {
+            let mut entry = index.entries[0];
+            entry.name_start = index.names.len() as u32;
+            entry.name_len = name.len() as u32;
+            entry.attributes = attributes;
+            index.names.push_str(name);
+            index.entries.push(entry);
+        }
+        index.stats.files += 2;
+        index.stats.folders += 1;
+        let preferred = SearchOptions {
+            sort: SortOrder::Preferred,
+            ..Default::default()
+        };
+        let name = SearchOptions {
+            sort: SortOrder::Name,
+            ..Default::default()
+        };
+
+        for query in ["filler", "file:"] {
+            assert_matches_reference(&index, query, &preferred, usize::MAX);
+            assert!(!index.has_complete_order(SortOrder::Preferred));
+        }
+        let grouped = assert_matches_reference(&index, "", &preferred, usize::MAX);
+        assert_eq!(grouped.ids[0], application);
+        assert_eq!(grouped.ids.last(), Some(&(application + 2)));
+        let order = index.complete_order_snapshot(SortOrder::Preferred).unwrap();
+        assert!(Arc::ptr_eq(&grouped.ids, &order.base));
+        assert_eq!(
+            assert_matches_reference(&index, "file:", &preferred, 32).ids[0],
+            application
+        );
+
+        let cross_type = assert_matches_reference(&index, "", &name, usize::MAX);
+        assert_eq!(cross_type.ids[0], application + 2);
+        assert_eq!(cross_type.ids.last(), Some(&application));
+
+        let again = assert_matches_reference(&index, "", &preferred, usize::MAX);
+        assert_eq!(again.ids, grouped.ids);
     }
 
     fn expression(text: &str) -> Result<Expr> {

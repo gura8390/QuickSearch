@@ -59,6 +59,8 @@ const INSTANCE: PCWSTR = w!("WanWuSearch.HeaderAccessibility.Instance");
 const CREATOR_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CreatorThread");
 const CALLBACK_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CallbackThread");
 const SORT_COLUMN: PCWSTR = w!("WanWuSearch.HeaderAccessibility.SortColumn");
+const PRIORITY_SORT: usize = 5;
+const PRIORITY_DESCRIPTION: &str = "当前先按优先级分组，同组按自然名称排序";
 const COLUMN_NAMES: [&str; 4] = ["名称", "所在目录", "大小", "修改时间"];
 const APPLICATION_COLUMN_NAMES: [&str; 2] = ["启动入口", "类型"];
 
@@ -221,6 +223,10 @@ impl HeaderAccessible {
     fn selected_column(&self) -> Option<usize> {
         let value = unsafe { GetPropW(self.life.header(), SORT_COLUMN) }.0 as usize;
         (1..=4).contains(&value).then(|| value - 1)
+    }
+
+    fn priority_sort(&self) -> bool {
+        unsafe { GetPropW(self.life.header(), SORT_COLUMN) }.0 as usize == PRIORITY_SORT
     }
 
     fn focused_column(&self) -> Option<usize> {
@@ -413,6 +419,9 @@ impl IRawElementProviderSimple_Impl for HeaderAccessible_Impl {
         if property == UIA_NamePropertyId {
             return Ok(self.get_accName(&this)?.into());
         }
+        if property == UIA_ItemStatusPropertyId && self.child == 0 && self.priority_sort() {
+            return Ok(VARIANT::from(PRIORITY_DESCRIPTION));
+        }
         if property == UIA_ControlTypePropertyId {
             return Ok(VARIANT::from(if self.child == 0 {
                 UIA_HeaderControlTypeId.0
@@ -585,11 +594,15 @@ impl IAccessible_Impl for HeaderAccessible_Impl {
         let mut text = unsafe { base.get_accDescription(&effective) }
             .unwrap_or_default()
             .to_string();
-        let selected = self.selected_name(&base);
         if !text.is_empty() {
             text.push('。');
         }
-        text.push_str(&format!("当前按{selected}升序排序"));
+        if self.priority_sort() {
+            text.push_str(PRIORITY_DESCRIPTION);
+        } else {
+            let selected = self.selected_name(&base);
+            text.push_str(&format!("当前按{selected}升序排序"));
+        }
         if let Ok((_, name)) = self.column(child) {
             text.push_str(&format!("。默认动作是按{name}升序排序"));
         }
@@ -900,20 +913,24 @@ pub unsafe fn install(
 }
 
 /// # Safety
-/// Call on the header's owning UI thread after the real sort option changes.
+/// Call on the owning UI thread. None indicates grouped priority sorting.
 pub unsafe fn set_sort_column(
     header: windows_sys::Win32::Foundation::HWND,
-    logical: usize,
+    logical: Option<usize>,
 ) -> Result<()> {
-    ensure!(logical < 4, "列排序标识超出四列范围");
+    ensure!(
+        logical.is_none_or(|column| column < 4),
+        "列排序标识超出四列范围"
+    );
     let header = HWND(header);
     ensure!(
         !unsafe { GetPropW(header, INSTANCE) }.is_invalid(),
         "列标题无障碍尚未安装或已经关闭"
     );
-    unsafe { SetPropW(header, SORT_COLUMN, Some(HANDLE((logical + 1) as *mut _))) }
+    let value = logical.map_or(PRIORITY_SORT, |column| column + 1);
+    unsafe { SetPropW(header, SORT_COLUMN, Some(HANDLE(value as *mut _))) }
         .context("无法更新列标题的真实排序状态")?;
-    for child in 1..=4 {
+    for child in 0..=4 {
         unsafe {
             NotifyWinEvent(
                 EVENT_OBJECT_DESCRIPTIONCHANGE,

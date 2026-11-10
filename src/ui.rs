@@ -1,7 +1,7 @@
 //! Native Win32 controls keep keyboard and Windows accessibility semantics intact.
 use crate::header_accessibility;
 use crate::{
-    config::{AppConfig, autostart_enabled, write_autostart},
+    config::{AppConfig, DefaultSort, autostart_enabled, write_autostart},
     engine::{self, ChangeImpact, Index, ScanOptions, ScanProgress},
     main_style,
     query::{self, SearchOptions, SearchRefreshScope, SearchResult, SortOrder},
@@ -150,7 +150,7 @@ const CATEGORY_LABEL: u16 = 1103;
 const RESULTS_LABEL: u16 = 1104;
 const KEYBOARD_HINT: u16 = 1105;
 const SC_HIDE_TO_TRAY: usize = 0x1a00;
-const SC_PREFERRED_SORT: usize = 0x1a10;
+const SC_DEFAULT_SORT: usize = 0x1a10;
 const COMMAND_BAND: i32 = 135;
 const ACTION_BAND: i32 = 50;
 const STATUS_BAND: i32 = 50;
@@ -180,6 +180,9 @@ const SETTING_STATUS: u16 = 2010;
 const PHONETIC: u16 = 2011;
 const BACKGROUND_SECONDS: u16 = 2012;
 const TRAY_SECONDS: u16 = 2013;
+const DEFAULT_SORT_PRIORITY: u16 = 2014;
+const DEFAULT_SORT_NATURAL: u16 = 2015;
+const DEFAULT_SORT_LABEL: u16 = 2115;
 const LIMIT: usize = usize::MAX;
 static TRACE_FILE: OnceLock<PathBuf> = OnceLock::new();
 static TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -444,6 +447,7 @@ struct PendingPresentation {
 struct App {
     hwnd: HWND,
     settings: HWND,
+    settings_autostart_initial: bool,
     config_dir: PathBuf,
     config: AppConfig,
     index: Arc<RwLock<Index>>,
@@ -464,7 +468,7 @@ struct App {
     change_timer_active: bool,
     result_scope: Option<(u64, SearchRefreshScope)>,
     selection: Option<SelectionAnchor>,
-    sort: SortOrder,
+    sort_override: Option<SortOrder>,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     search_tx: Sender<SearchTask>,
@@ -491,6 +495,7 @@ struct App {
     resume_client: wanwu_search::resume::ResumeClient,
     resume_top_row: Option<usize>,
     hibernating: bool,
+    hibernate_empty_sort: Option<SortOrder>,
     index_ready: bool,
     resume_baseline_verified: Arc<AtomicBool>,
     startup_checkpoint: Arc<Mutex<Option<StartupCheckpoint>>>,
@@ -687,6 +692,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         let state = Box::new(RefCell::new(App {
             hwnd: null_mut(),
             settings: null_mut(),
+            settings_autostart_initial: false,
             config_dir,
             config,
             index: Arc::new(RwLock::new(Index::empty())),
@@ -707,7 +713,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             change_timer_active: false,
             result_scope: None,
             selection: None,
-            sort: SortOrder::Preferred,
+            sort_override: None,
             tx,
             rx,
             search_tx,
@@ -734,6 +740,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             resume_client,
             resume_top_row: None,
             hibernating: false,
+            hibernate_empty_sort: None,
             index_ready: false,
             resume_baseline_verified: Arc::new(AtomicBool::new(false)),
             startup_checkpoint: Arc::new(Mutex::new(None)),
@@ -977,6 +984,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                     (scope.as_ref() == Some(&checkpoint.scope)).then(|| checkpoint.cursors.clone())
                 })
                 .unwrap_or_default();
+            let mut name_order_saved = false;
             let prepared_name_bytes =
                 if state.had_index && (state.hibernating || !startup_cursors.is_empty()) {
                     // A finishing query can still hold a read lock. In that case
@@ -992,12 +1000,29 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             if state.had_index
                 && let Ok(index) = state.index.read()
             {
-                match index.save(&state.config_dir.join("index.db")) {
-                    Ok(())
+                match index.save_with_checksum(&state.config_dir.join("index.db")) {
+                    Ok(checksum)
                         if state.index_ready
                             && state.watch_error.is_none()
                             && index.stats.errors == 0 =>
                     {
+                        if state.hibernating {
+                            name_order_saved = applied_seq.is_some()
+                                && failure.is_none()
+                                && prepared_name_bytes.is_some()
+                                && state.hibernate_empty_sort.is_some_and(|sort| {
+                                    resume::save_wake_name_order(
+                                        &state.config_dir,
+                                        &index,
+                                        checksum,
+                                        sort,
+                                    )
+                                    .unwrap_or(false)
+                                });
+                            if !name_order_saved {
+                                resume::discard_wake_name_order(&state.config_dir);
+                            }
+                        }
                         save_startup_receipt(
                             hwnd,
                             &state.config_dir,
@@ -1006,7 +1031,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                             prepared_name_bytes,
                         );
                     }
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(e) => failure = Some(e.context("退出时无法保存索引")),
                 }
                 if let Err(e) = crate::index_diagnostics::save_snapshot(
@@ -1033,6 +1058,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                     .unwrap_or_default(),
                     state.resume_baseline_verified.load(Ordering::Acquire),
                     prepared_name_bytes,
+                    name_order_saved,
                 )
             {
                 failure = Some(e.context("无法确认可安全恢复的休眠快照"));
@@ -1278,7 +1304,7 @@ impl App {
                 self.index.clone(),
                 self.index_revision.clone(),
             )?);
-            self.update_sort_presentation(0)
+            self.update_sort_presentation(self.effective_sort())
                 .context("无法初始化列标题的排序状态")?;
             if TRACE_FILE.get().is_some() {
                 let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
@@ -1322,8 +1348,8 @@ impl App {
             AppendMenuW(
                 system_menu,
                 MF_STRING,
-                SC_PREFERRED_SORT,
-                wide("恢复常用排序(&R)").as_ptr(),
+                SC_DEFAULT_SORT,
+                wide("恢复默认排序(&R)").as_ptr(),
             );
             AppendMenuW(
                 system_menu,
@@ -1343,11 +1369,9 @@ impl App {
         Ok(())
     }
 
-    unsafe fn update_sort_presentation(&self, column: usize) -> Result<()> {
+    unsafe fn update_sort_presentation(&self, sort: SortOrder) -> Result<()> {
         unsafe {
-            if column >= 4 {
-                return Err(anyhow!("排序列必须为名称、所在目录、大小或修改时间"));
-            }
+            let column = (sort != SortOrder::Preferred).then(|| Self::sort_column(sort));
             let list = GetDlgItem(self.hwnd, RESULTS as i32);
             let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
             if header.is_null() {
@@ -1368,7 +1392,7 @@ impl App {
                     return Err(anyhow!("无法读取列标题{item}的排序状态"));
                 }
                 value.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
-                if item == column {
+                if Some(item) == column {
                     value.fmt |= HDF_SORTUP;
                 }
                 if SendMessageW(
@@ -1415,6 +1439,17 @@ impl App {
         Ok(())
     }
 
+    fn default_sort(&self) -> SortOrder {
+        match self.config.default_sort {
+            DefaultSort::Priority => SortOrder::Preferred,
+            DefaultSort::Natural => SortOrder::Name,
+        }
+    }
+
+    fn effective_sort(&self) -> SortOrder {
+        self.sort_override.unwrap_or_else(|| self.default_sort())
+    }
+
     fn sort_column(sort: SortOrder) -> usize {
         match sort {
             SortOrder::Name | SortOrder::Preferred => 0,
@@ -1432,10 +1467,10 @@ impl App {
             3 => SortOrder::Modified,
             _ => return,
         };
-        unsafe { self.apply_sort(sort) };
+        unsafe { self.apply_sort(Some(sort)) };
     }
 
-    unsafe fn apply_sort(&mut self, sort: SortOrder) {
+    unsafe fn apply_sort(&mut self, sort_override: Option<SortOrder>) {
         unsafe {
             if self.exiting || IsWindow(self.hwnd) == 0 {
                 return;
@@ -1444,9 +1479,10 @@ impl App {
                 self.notice("请先关闭当前弹窗，再更改结果排序。".into());
                 return;
             }
+            let sort = sort_override.unwrap_or_else(|| self.default_sort());
             let column = Self::sort_column(sort);
-            if let Err(error) = self.update_sort_presentation(column) {
-                let previous = Self::sort_column(self.sort);
+            if let Err(error) = self.update_sort_presentation(sort) {
+                let previous = self.effective_sort();
                 let restoration = self.update_sort_presentation(previous);
                 let detail = restoration
                     .err()
@@ -1455,11 +1491,11 @@ impl App {
                 self.notice(format!("无法更改列排序：{error:#}{detail}"));
                 return;
             }
-            self.sort = sort;
+            self.sort_override = sort_override;
             trace_note(
                 self.hwnd,
                 "sort_intent_applied",
-                serde_json::json!({"column":column,"order":sort}),
+                serde_json::json!({"column":column,"order":sort,"follow_default":sort_override.is_none()}),
             );
             self.queue_search();
         }
@@ -1756,12 +1792,12 @@ impl App {
                     0
                 },
                 category: Some(self.category),
-                sort: match self.sort {
-                    SortOrder::Preferred => 0,
-                    SortOrder::Name => 4,
-                    SortOrder::Path => 1,
-                    SortOrder::Size => 2,
-                    SortOrder::Modified => 3,
+                sort: match self.sort_override {
+                    None | Some(SortOrder::Preferred) => 0,
+                    Some(SortOrder::Name) => 4,
+                    Some(SortOrder::Path) => 1,
+                    Some(SortOrder::Size) => 2,
+                    Some(SortOrder::Modified) => 3,
                 },
                 selected_path_utf16: self
                     .selection
@@ -1788,14 +1824,14 @@ impl App {
                 });
                 self.select_category(category, false);
                 self.displayed_category = category;
-                self.sort = match session.sort {
-                    1 => SortOrder::Path,
-                    2 => SortOrder::Size,
-                    3 => SortOrder::Modified,
-                    4 => SortOrder::Name,
-                    _ => SortOrder::Preferred,
+                self.sort_override = match session.sort {
+                    1 => Some(SortOrder::Path),
+                    2 => Some(SortOrder::Size),
+                    3 => Some(SortOrder::Modified),
+                    4 => Some(SortOrder::Name),
+                    _ => None,
                 };
-                let _ = self.update_sort_presentation(Self::sort_column(self.sort));
+                let _ = self.update_sort_presentation(self.effective_sort());
                 self.resume_top_row = Some(session.top_row);
                 self.selection = session.selected_path_utf16.map(|p| SelectionAnchor {
                     entry_id: u32::MAX,
@@ -1842,6 +1878,14 @@ impl App {
             include_hidden: self.config.include_hidden,
         }
     }
+    fn empty_name_sort(&self, query: &str) -> Option<SortOrder> {
+        let sort = self.effective_sort();
+        (self.category == SearchCategory::All
+            && matches!(sort, SortOrder::Name | SortOrder::Preferred)
+            && query.trim().is_empty())
+        .then_some(sort)
+    }
+
     unsafe fn start_index(&mut self, load: bool) {
         if self.indexing {
             unsafe {
@@ -1894,6 +1938,11 @@ impl App {
         let resume_baseline_verified = self.resume_baseline_verified.clone();
         let startup_checkpoint = self.startup_checkpoint.clone();
         let watch_changes = self.config.watch_changes;
+        let restore_name_order = if load {
+            self.empty_name_sort(&unsafe { text(GetDlgItem(self.hwnd, QUERY as i32)) })
+        } else {
+            None
+        };
         self.scan_thread = Some(thread::spawn(move || {
             let post = |event| {
                 if tx.send(event).is_ok() {
@@ -1907,7 +1956,11 @@ impl App {
             let tracing = TRACE_FILE.get().is_some();
             let handoff_clock = (tracing && load).then(Instant::now);
             let snapshot = if load {
-                wanwu_search::resume::load_handoff_snapshot(&resume_client, &options)
+                wanwu_search::resume::load_handoff_snapshot(
+                    &resume_client,
+                    &options,
+                    restore_name_order,
+                )
             } else {
                 Ok(None)
             };
@@ -2342,7 +2395,7 @@ impl App {
             phonetic: self.config.chinese_phonetic,
             files_only: false,
             folders_only: self.category == SearchCategory::Folders,
-            sort: self.sort,
+            sort: self.effective_sort(),
         };
         let task = SearchTask {
             index: self.index.clone(),
@@ -2358,7 +2411,7 @@ impl App {
                 trace_note(
                     self.hwnd,
                     "search_queued",
-                    serde_json::json!({"generation":task.generation,"query":task.text,"category":task.category.label(),"queue_work_ms":clock.elapsed().as_secs_f64()*1000.0}),
+                    serde_json::json!({"generation":task.generation,"query":task.text,"category":task.category.label(),"sort":task.options.sort,"queue_work_ms":clock.elapsed().as_secs_f64()*1000.0}),
                 );
             }
         }
@@ -3135,7 +3188,7 @@ impl App {
                     };
                     let version = VERSION.strip_suffix(".0").unwrap_or(VERSION);
                     let help = format!(
-                        "极搜 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\nCtrl+1～4：依次按名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
+                        "极搜 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\n默认结果排序可在设置中选择。Ctrl+1～4 依次按自然名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
                     );
                     MessageBoxW(
                         self.hwnd,
@@ -3252,7 +3305,7 @@ impl App {
             }
             let s = self.dpi as i32;
             let width = 700 * s / 96;
-            let height = 640 * s / 96;
+            let height = 676 * s / 96;
             let state = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
             self.settings = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
@@ -3294,6 +3347,7 @@ impl App {
     }
     unsafe fn create_settings(&mut self, hwnd: HWND) {
         unsafe {
+            self.settings_autostart_initial = autostart_enabled();
             self.child(
                 hwnd,
                 "STATIC",
@@ -3349,7 +3403,11 @@ impl App {
                     "监测文件变化并更新索引(&W)",
                     self.config.watch_changes,
                 ),
-                (AUTOSTART, "登录时启动极搜(&A)", autostart_enabled()),
+                (
+                    AUTOSTART,
+                    "登录时启动极搜(&A)",
+                    self.settings_autostart_initial,
+                ),
                 (
                     PHONETIC,
                     "启用小鹤双拼和首字母检索(&P)",
@@ -3374,7 +3432,33 @@ impl App {
                 0,
                 2103,
             );
-            self.child(hwnd, "STATIC", "后台可见时释放等待（秒）(&B)", 0, 2112);
+            self.child(hwnd, "STATIC", "默认结果排序", 0, DEFAULT_SORT_LABEL);
+            for (id, label, sort, group) in [
+                (
+                    DEFAULT_SORT_PRIORITY,
+                    "优先级排序",
+                    DefaultSort::Priority,
+                    WS_GROUP | WS_TABSTOP,
+                ),
+                (
+                    DEFAULT_SORT_NATURAL,
+                    "自然语言排序",
+                    DefaultSort::Natural,
+                    0,
+                ),
+            ] {
+                check(
+                    self.child(hwnd, "BUTTON", label, group | BS_AUTORADIOBUTTON as u32, id),
+                    self.config.default_sort == sort,
+                );
+            }
+            self.child(
+                hwnd,
+                "STATIC",
+                "后台可见时释放等待（秒）(&B)",
+                WS_GROUP,
+                2112,
+            );
             self.child(
                 hwnd,
                 "EDIT",
@@ -3435,12 +3519,15 @@ impl App {
                 place(id, 20, 146 + i as i32 * 28, width - p(40), p(26));
             }
             place(2103, 20, 320, width - p(40), p(44));
-            place(2112, 20, 372, p(400), p(30));
-            place(BACKGROUND_SECONDS, 450, 372, p(100), p(30));
-            place(2113, 20, 410, p(410), p(30));
-            place(TRAY_SECONDS, 450, 410, p(100), p(30));
-            place(2114, 20, 448, width - p(40), p(44));
-            place(SETTING_STATUS, 20, 500, width - p(40), p(44));
+            place(DEFAULT_SORT_LABEL, 20, 372, p(134), p(30));
+            place(DEFAULT_SORT_PRIORITY, 163, 370, p(156), p(30));
+            place(DEFAULT_SORT_NATURAL, 327, 370, p(180), p(30));
+            place(2112, 20, 408, p(400), p(30));
+            place(BACKGROUND_SECONDS, 450, 408, p(100), p(30));
+            place(2113, 20, 446, p(410), p(30));
+            place(TRAY_SECONDS, 450, 446, p(100), p(30));
+            place(2114, 20, 484, width - p(40), p(44));
+            place(SETTING_STATUS, 20, 536, width - p(40), p(44));
             let y = rect.bottom - p(48);
             MoveWindow(
                 GetDlgItem(hwnd, SAVE as i32),
@@ -3505,6 +3592,21 @@ impl App {
             next.start_hidden = checked(GetDlgItem(hwnd, START_HIDDEN as i32));
             next.watch_changes = checked(GetDlgItem(hwnd, WATCH as i32));
             next.chinese_phonetic = checked(GetDlgItem(hwnd, PHONETIC as i32));
+            next.default_sort = match (
+                checked(GetDlgItem(hwnd, DEFAULT_SORT_PRIORITY as i32)),
+                checked(GetDlgItem(hwnd, DEFAULT_SORT_NATURAL as i32)),
+            ) {
+                (true, false) => DefaultSort::Priority,
+                (false, true) => DefaultSort::Natural,
+                _ => {
+                    set_text(
+                        GetDlgItem(hwnd, SETTING_STATUS as i32),
+                        "请选择一种默认结果排序。",
+                    );
+                    SetFocus(GetDlgItem(hwnd, DEFAULT_SORT_PRIORITY as i32));
+                    return;
+                }
+            };
             let indexing_changed = next.roots != self.config.roots
                 || next.excluded != self.config.excluded
                 || next.include_hidden != self.config.include_hidden;
@@ -3534,9 +3636,13 @@ impl App {
             };
             next.background_release_seconds = background;
             next.tray_release_seconds = tray;
-            let previous_autostart = autostart_enabled();
             let wanted = checked(GetDlgItem(hwnd, AUTOSTART as i32));
-            if let Err(e) = write_autostart(wanted) {
+            let previous_autostart = (wanted != self.settings_autostart_initial)
+                .then(autostart_enabled)
+                .filter(|current| *current != wanted);
+            if previous_autostart.is_some()
+                && let Err(e) = write_autostart(wanted)
+            {
                 set_text(
                     GetDlgItem(hwnd, SETTING_STATUS as i32),
                     &format!("无法修改登录启动：{e:#}"),
@@ -3544,7 +3650,9 @@ impl App {
                 return;
             }
             if let Err(e) = next.save(&self.config_dir) {
-                let _ = write_autostart(previous_autostart);
+                if let Some(previous) = previous_autostart {
+                    let _ = write_autostart(previous);
+                }
                 set_text(
                     GetDlgItem(hwnd, SETTING_STATUS as i32),
                     &format!("无法保存设置：{e:#}"),
@@ -3553,16 +3661,23 @@ impl App {
             }
             let watch_changed = next.watch_changes != self.config.watch_changes;
             let phonetic_changed = next.chinese_phonetic != self.config.chinese_phonetic;
+            let sort_changed = next.default_sort != self.config.default_sort;
             self.config = next;
             self.search_settings_error = None;
             self.close_settings();
             self.notice("设置已保存并生效。".into());
+            if sort_changed {
+                self.sort_override = None;
+                if let Err(error) = self.update_sort_presentation(self.effective_sort()) {
+                    self.notice(format!("排序设置已保存，但无法刷新列标题：{error:#}"));
+                }
+            }
             crate::supervisor::notify_host(crate::supervisor::CONFIG_CHANGED, 0);
             // A scope/monitor change must create a new host feed and nonce.
             if indexing_changed || watch_changed {
                 return;
             }
-            if phonetic_changed && !indexing_changed {
+            if phonetic_changed || sort_changed {
                 self.queue_search();
             }
         }
@@ -4052,8 +4167,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.act(HIDE);
                 0
             }
-            WM_SYSCOMMAND if w & 0xfff0 == SC_PREFERRED_SORT => {
-                app.apply_sort(SortOrder::Preferred);
+            WM_SYSCOMMAND if w & 0xfff0 == SC_DEFAULT_SORT => {
+                app.apply_sort(None);
                 0
             }
             WM_LBUTTONDOWN => {
@@ -4295,15 +4410,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     );
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
-                    if let Err(e) =
-                        crate::supervisor::write_session(&app.config_dir, &app.capture_session())
-                    {
+                    let session = app.capture_session();
+                    if let Err(e) = crate::supervisor::write_session(&app.config_dir, &session) {
                         app.exiting = false;
                         app.hibernating = false;
                         app.notice(format!("无法保存窗口状态，已暂缓休眠或退出：{e:#}"));
                         crate::supervisor::notify_host(crate::supervisor::WORKER_ASLEEP, 0);
                         return 0;
                     }
+                    app.hibernate_empty_sort = if app.hibernating {
+                        app.empty_name_sort(&session.query)
+                    } else {
+                        None
+                    };
                     drop(app);
                     DestroyWindow(hwnd);
                 }
