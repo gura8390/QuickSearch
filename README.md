@@ -1,6 +1,14 @@
-# 极搜 1.14
+# 极搜 1.14.0-p1
 
-极搜是独立实现的 Rust 文件搜索工具，支持前后台分级和按需加载，也支持搜索、排序、中文小鹤双拼、首字母、设置、文件操作及系统无障碍。原版 Everything 的封存策略继续有效。
+极搜（QuickSearch）是独立实现的 Rust Windows 文件搜索工具，支持前后台分级休眠和按需加载，也支持极速搜索、自然语言/优先级排序、中文小鹤双拼与首字母检索、分类筛选、设置持久化、文件操作及完整系统无障碍。原版 Everything 的封存策略继续有效。
+
+> 当前 `main` 分支即为正式版（最新 Release：`v1.14.0-p1`）；原旧版普通版分支与旧 Release 已移除。澄明原生工具风界面重构试验位于技术分支 `clear-1.1.5`。
+
+## 1.14.0-p1 更新要点
+
+- 跳过缺失或不可访问的索引根目录，避免单个无效路径阻断整体索引。
+- 开机自启动统一通过 Windows 启动文件夹（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\极搜.lnk`）管理，不再写入注册表。
+- 统一工程目录、数据目录与标识命名为 `QuickSearch`。
 
 ## 分级行为
 
@@ -41,11 +49,11 @@
 
 查询窗口、设置与文件操作保持普通权限；读取NTFS和受保护项目时按原方式请求管理员辅助进程。休眠会结束该助手，下一次需要管理员读取时可能再次出现系统授权。
 
-## 构建和基线
+## 构建和分支说明
 
-- 普通版分支：`普通版`，发布版本 1.0。
-- 完整原始Rust基线标签：`普通版-0.1.12-完整基线`，原0.1.12发布包和历次证据保持原样。
-- 使用`scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build`构建；Windows SDK和MSVC配置沿用本地现有脚本。
-- 生命周期和资源验收脚本为`verify-preview-lifecycle.ps1`与`benchmark-preview-lifecycle.py`，实际GUI入口通过UI Automation测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
+- **正式版分支**：`main`，当前正式发布版本 `1.14.0-p1`（Tag：`v1.14.0-p1`）。
+- **技术分支**：`clear-1.1.5`（澄明原生工具风 Rust + `egui` 界面重构技术分支，含已知缺陷说明）。
+- 使用 `scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build` 构建；Windows SDK 和 MSVC 配置沿用本地现有脚本。
+- 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`，实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
 
 本版没有用清空工作集来冒充释放私有提交，也没有直接将旧变长数据库强转为内存映射结构。内存映射的取舍见架构研究文档；本次主机制是退出整个搜索进程，释放其索引、缓存、线程及分配器资源。
