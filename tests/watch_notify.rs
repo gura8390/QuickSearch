@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use wanwu_search::{engine, query, watch};
+use quick_search::{engine, query, watch};
 
 #[test]
 fn kernel_notifications_update_names_and_stop_cleanly() {

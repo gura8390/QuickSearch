@@ -1,4 +1,7 @@
 //! Native Win32 controls keep keyboard and Windows accessibility semantics intact.
+#[path = "ui_motion.rs"]
+mod ui_motion;
+
 use crate::header_accessibility;
 use crate::{
     config::{AppConfig, DefaultSort, autostart_enabled, write_autostart},
@@ -17,14 +20,14 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant},
 };
-use wanwu_search::{
+use quick_search::{
     ntfs::JournalCursor,
     resume::{self, DurableSnapshot},
     watch::{Change, ChangeKind},
@@ -43,7 +46,6 @@ use windows_sys::Win32::{
 };
 
 const PRODUCT: &str = crate::supervisor::PRODUCT;
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // The portable package omits the proprietary font. Look for the user-supplied
 // private resource and installed fonts before explicitly selecting the fallback.
@@ -97,22 +99,23 @@ pub(crate) fn preferred_font_face() -> &'static str {
     }
 }
 
-const CLASS: &str = "WanWuSearch.Native.1";
-const SETTINGS_CLASS: &str = "WanWuSearch.Settings.1";
+const CLASS: &str = "QuickSearch.Native.1";
+const SETTINGS_CLASS: &str = "QuickSearch.Settings.1";
 const EVENT: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const CONTROL: u32 = WM_APP + 21;
 const HEADER_SORT: u32 = WM_APP + 22;
 const HEADER_SORT_WAKE: u32 = WM_APP + 23;
 const PRESENTATION_FENCE: u32 = WM_APP + 24;
+const MOTION_FOCUS: u32 = WM_APP + 25;
 const PRESENTATION_RETRY: usize = 4;
+const MOTION_FRAME: usize = 5;
+const EVENT_RETRY: usize = 6;
 const HEADER_DIAG_LIST_SUBCLASS: usize = 0x5748_4401;
 const HEADER_DIAG_INPUT_SUBCLASS: usize = 0x5748_4402;
 const DEBOUNCE: usize = 2;
 const CHANGE_REFRESH: usize = 3;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const PAPER: u32 = 0x00f0f5f5;
-const INK: u32 = 0x002e1a1a;
 const WHITE: u32 = 0x00ffffff;
 const QUERY: u16 = 1001;
 const SEARCH: u16 = 1002;
@@ -145,6 +148,8 @@ const CATEGORY_CONTROLS: [(SearchCategory, u16, &str, i32); 5] = [
     (SearchCategory::Folders, CATEGORY_FOLDERS, "文件夹", 76),
     (SearchCategory::Other, CATEGORY_OTHER, "其他文件", 93),
 ];
+const CATEGORY_LEFT: i32 = 95;
+const CATEGORY_GAP: i32 = 6;
 const SEARCH_LABEL: u16 = 1102;
 const CATEGORY_LABEL: u16 = 1103;
 const RESULTS_LABEL: u16 = 1104;
@@ -167,6 +172,21 @@ thread_local! {
     static PENDING_HEADER_SORT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 const HELP: u16 = 1016;
+const MOTION_BUTTONS: [u16; ui_motion::BUTTON_COUNT] = [
+    SEARCH,
+    REBUILD,
+    SETTINGS,
+    OPEN,
+    FOLDER,
+    COPY,
+    EXIT,
+    HELP,
+    CATEGORY_ALL,
+    CATEGORY_APPLICATIONS,
+    CATEGORY_EXE,
+    CATEGORY_FOLDERS,
+    CATEGORY_OTHER,
+];
 const ROOTS: u16 = 2001;
 const EXCLUDED: u16 = 2002;
 const HIDDEN: u16 = 2003;
@@ -182,6 +202,7 @@ const BACKGROUND_SECONDS: u16 = 2012;
 const TRAY_SECONDS: u16 = 2013;
 const DEFAULT_SORT_PRIORITY: u16 = 2014;
 const DEFAULT_SORT_NATURAL: u16 = 2015;
+const UI_MOTION: u16 = 2016;
 const DEFAULT_SORT_LABEL: u16 = 2115;
 const LIMIT: usize = usize::MAX;
 static TRACE_FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -287,6 +308,7 @@ struct WatchUpdate {
     batch_id: u64,
     // None means the full set of affected parents could not be established.
     parents: Option<Vec<String>>,
+    snapshots: Option<Box<engine::RefreshSnapshots>>,
     counts: IndexCounts,
 }
 struct ResultStatus {
@@ -302,6 +324,74 @@ struct SearchTask {
     options: SearchOptions,
     category: SearchCategory,
     generation: u64,
+}
+fn wait_search_index<'a>(
+    index: &'a RwLock<Index>,
+    epoch: &AtomicU64,
+    generation: u64,
+    timeout: Duration,
+) -> std::result::Result<Option<RwLockReadGuard<'a, Index>>, String> {
+    let started = Instant::now();
+    loop {
+        if epoch.load(Ordering::Acquire) != generation {
+            return Ok(None);
+        }
+        match index.try_read() {
+            Ok(index) => return Ok(Some(index)),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err("搜索索引锁已损坏，请重建索引。".into());
+            }
+            Err(TryLockError::WouldBlock) if started.elapsed() >= timeout => {
+                return Err(
+                    "索引正在校准文件变化，暂时无法完成搜索；校准完成后会自动更新结果。".into(),
+                );
+            }
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+#[cfg(test)]
+mod background_search_tests {
+    use super::*;
+
+    #[test]
+    fn busy_index_returns_readable_error_and_next_search_recovers() {
+        let index = RwLock::new(Index::empty());
+        let epoch = AtomicU64::new(1);
+        let writer = index.write().unwrap();
+        let failure = wait_search_index(&index, &epoch, 1, Duration::ZERO);
+        assert!(matches!(failure, Err(error) if error.contains("校准文件变化")));
+        drop(writer);
+        assert!(matches!(
+            wait_search_index(&index, &epoch, 1, Duration::ZERO),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn newer_input_cancels_search_wait_without_blocking_the_queue() {
+        let index = Arc::new(RwLock::new(Index::empty()));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let writer = index.write().unwrap();
+        let worker_index = index.clone();
+        let worker_epoch = epoch.clone();
+        let waiting = thread::spawn(move || {
+            let started = Instant::now();
+            assert!(matches!(
+                wait_search_index(&worker_index, &worker_epoch, 1, Duration::from_secs(2)),
+                Ok(None)
+            ));
+            started.elapsed()
+        });
+        thread::sleep(Duration::from_millis(30));
+        epoch.store(2, Ordering::Release);
+        assert!(waiting.join().unwrap() < Duration::from_secs(1));
+        drop(writer);
+        assert!(matches!(
+            wait_search_index(&index, &epoch, 2, Duration::ZERO),
+            Ok(Some(_))
+        ));
+    }
 }
 fn spawn_search_worker(search_rx: Receiver<SearchTask>, event_tx: Sender<UiEvent>, target: usize) {
     thread::spawn(move || unsafe {
@@ -361,8 +451,13 @@ fn spawn_search_worker(search_rx: Receiver<SearchTask>, event_tx: Sender<UiEvent
                 let mut search = search;
                 search().map_err(|error| format!("搜索应用程序失败：{error:#}"))
             } else {
-                match task.index.read() {
-                    Ok(index) => {
+                match wait_search_index(
+                    &task.index,
+                    &task.epoch,
+                    task.generation,
+                    Duration::from_secs(2),
+                ) {
+                    Ok(Some(index)) => {
                         if task.epoch.load(Ordering::Acquire) != task.generation {
                             continue;
                         }
@@ -384,7 +479,8 @@ fn spawn_search_worker(search_rx: Receiver<SearchTask>, event_tx: Sender<UiEvent
                         .map(|(result, scope)| (result, scope, None))
                         .map_err(|e| format!("搜索失败：{e:#}"))
                     }
-                    Err(_) => Err("搜索索引锁已损坏，请重建索引。".to_owned()),
+                    Ok(None) => continue,
+                    Err(error) => Err(error),
                 }
             };
             if task.epoch.load(Ordering::Acquire) != task.generation {
@@ -474,6 +570,10 @@ struct App {
     search_tx: Sender<SearchTask>,
     app_search_tx: Option<Sender<SearchTask>>,
     cancel: Arc<AtomicBool>,
+    // Unlike the build cancellation flag, this survives start_index and the
+    // destruction of the search window during hibernation cleanup.
+    shutdown_cancel: Arc<AtomicBool>,
+    watch_interrupted: Arc<AtomicBool>,
     indexing: bool,
     had_index: bool,
     tray_ok: bool,
@@ -482,17 +582,17 @@ struct App {
     title_font: HFONT,
     settings_font: HFONT,
     font_face: &'static str,
-    brush: HBRUSH,
     edit_brush: HBRUSH,
     dpi: u32,
     high_contrast: bool,
+    motion: ui_motion::Motion,
     status: String,
     result_status: Option<ResultStatus>,
     deferred_index_counts: Option<IndexCounts>,
     exiting: bool,
     watcher: Option<crate::watch::Watcher>,
-    remote_watcher: Option<wanwu_search::resume::RemoteWatcher>,
-    resume_client: wanwu_search::resume::ResumeClient,
+    remote_watcher: Option<quick_search::resume::RemoteWatcher>,
+    resume_client: quick_search::resume::ResumeClient,
     resume_top_row: Option<usize>,
     hibernating: bool,
     hibernate_empty_sort: Option<SortOrder>,
@@ -500,7 +600,7 @@ struct App {
     resume_baseline_verified: Arc<AtomicBool>,
     startup_checkpoint: Arc<Mutex<Option<StartupCheckpoint>>>,
     selection_lost: bool,
-    metadata_session: Option<wanwu_search::metadata_broker::Session>,
+    metadata_session: Option<quick_search::metadata_broker::Session>,
     scan_thread: Option<thread::JoinHandle<()>>,
     watch_error: Option<String>,
     startup_error: Option<String>,
@@ -545,13 +645,14 @@ fn replay_startup_snapshot(
     options: &ScanOptions,
     resume_client: &resume::ResumeClient,
     cancel: &AtomicBool,
+    shutdown_cancel: &AtomicBool,
 ) -> Result<(Index, Vec<JournalCursor>, usize, Vec<PathBuf>)> {
     anyhow::ensure!(
         resume_client.startup_monitor_ready()?,
         "实时文件监测尚未覆盖索引范围"
     );
-    let rescan_roots = wanwu_search::ntfs::offline_rescan_roots(options, &snapshot.cursors)?;
-    let report = wanwu_search::metadata_broker::replay_offline(&snapshot.cursors)?;
+    let rescan_roots = quick_search::ntfs::offline_rescan_roots(options, &snapshot.cursors)?;
+    let report = quick_search::metadata_broker::replay_offline(&snapshot.cursors)?;
     anyhow::ensure!(!cancel.load(Ordering::Acquire), "索引恢复已取消");
     let changes: Vec<_> = report
         .changes
@@ -574,7 +675,15 @@ fn replay_startup_snapshot(
             Ok::<_, anyhow::Error>(())
         };
         ensure_roots_present()?;
-        index.refresh_paths(&rescan_roots, options)?;
+        let rescans: Vec<_> = rescan_roots
+            .iter()
+            .cloned()
+            .map(|path| Change {
+                path,
+                kind: ChangeKind::Rescan,
+            })
+            .collect();
+        index.refresh_changes_cancelable(&rescans, options, shutdown_cancel)?;
         ensure_roots_present()?;
         anyhow::ensure!(!cancel.load(Ordering::Acquire), "索引恢复已取消");
         // Replacing a volume leaves tombstones. At this unpublished boundary
@@ -585,7 +694,7 @@ fn replay_startup_snapshot(
         }
     }
     if !changes.is_empty() {
-        index.refresh_changes(&changes, options)?;
+        index.refresh_changes_cancelable(&changes, options, shutdown_cancel)?;
     }
     anyhow::ensure!(index.stats.errors == 0, "离线文件变化未能完整读取");
     anyhow::ensure!(
@@ -610,18 +719,16 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         } else {
             1
         };
-        let mutex = windows_sys::Win32::System::Threading::CreateMutexW(
-            null(),
-            0,
-            wide(&format!(
-                "Local\\WanWuSearch.Preview.Worker.{identity:016x}"
-            ))
-            .as_ptr(),
-        );
+        let mutex_name = wide(&format!(
+            "Local\\QuickSearch.Preview.Worker.{identity:016x}"
+        ));
+        let mutex =
+            windows_sys::Win32::System::Threading::CreateMutexW(null(), 0, mutex_name.as_ptr());
+        let mutex_error = GetLastError();
         if mutex.is_null() {
-            return Err(anyhow!("无法创建极搜实例锁：{}", GetLastError()));
+            return Err(anyhow!("无法创建极搜实例锁：{mutex_error}"));
         }
-        let already = GetLastError() == ERROR_ALREADY_EXISTS;
+        let already = mutex_error == ERROR_ALREADY_EXISTS;
         let _instance = InstanceHandle(mutex);
         if already {
             for _ in 0..100 {
@@ -639,7 +746,9 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         }
         let config = AppConfig::load(&config_dir).context("无法读取极搜设置")?;
         let endpoint = crate::supervisor::worker_endpoint().context("缺少极搜唤醒进程")?;
-        let resume_client = wanwu_search::resume::ResumeClient::connect(endpoint, &config_dir)?;
+        let resume_client = quick_search::resume::ResumeClient::connect(endpoint, &config_dir)?;
+        let _exit_signal = crate::supervisor::WorkerExitSignal::start(endpoint)?;
+        let shutdown_cancel = _exit_signal.flag();
         let _accessibility_apartment = header_accessibility::AccessibilityApartment::initialize()
             .context("无法启动列标题无障碍支持")?;
         if std::env::args().any(|arg| arg == "--verify-presentation") {
@@ -719,6 +828,8 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             search_tx,
             app_search_tx: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            shutdown_cancel,
+            watch_interrupted: Arc::new(AtomicBool::new(false)),
             indexing: false,
             had_index: false,
             tray_ok: false,
@@ -727,10 +838,10 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             title_font: null_mut(),
             settings_font: null_mut(),
             font_face,
-            brush: CreateSolidBrush(PAPER),
             edit_brush: CreateSolidBrush(WHITE),
             dpi: 96,
             high_contrast: main_style::high_contrast(),
+            motion: ui_motion::Motion::default(),
             status: "正在准备文件索引…".into(),
             result_status: None,
             deferred_index_counts: None,
@@ -785,7 +896,6 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             DeleteObject(state.font);
             DeleteObject(state.title_font);
             DeleteObject(state.settings_font);
-            DeleteObject(state.brush);
             DeleteObject(state.edit_brush);
             drop(state);
             return Err(anyhow!(message));
@@ -815,6 +925,8 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             UpdateWindow(hwnd);
             SetFocus(GetDlgItem(hwnd, QUERY as i32));
             let mut state = (*raw).borrow_mut();
+            state.reveal_motion();
+            state.update_motion_focus();
             if state.category.applications() {
                 state.queue_search();
             }
@@ -956,9 +1068,12 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         {
             let mut state = (*raw).borrow_mut();
             state.cancel.store(true, Ordering::Release);
+            let was_hibernating = state.hibernating;
+            crate::supervisor::exit_trace(&state.config_dir, "worker_stop_notifications_begin");
             let applied_seq = if let Some(remote) = state.remote_watcher.take() {
                 match remote.stop() {
                     Ok(seq) => Some(seq),
+                    Err(_) if state.shutdown_cancel.load(Ordering::Acquire) => None,
                     Err(e) => {
                         failure = Some(e.context("无法确认文件变化处理边界"));
                         None
@@ -967,10 +1082,22 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             } else {
                 None
             };
+            crate::supervisor::exit_trace(&state.config_dir, "worker_stop_notifications_end");
             state.watcher.take();
+            crate::supervisor::exit_trace(&state.config_dir, "worker_join_scan_begin");
             if let Some(worker) = state.scan_thread.take() {
                 let _ = worker.join();
             }
+            crate::supervisor::exit_trace(&state.config_dir, "worker_join_scan_end");
+            if state.shutdown_cancel.load(Ordering::Acquire) {
+                state.hibernating = false;
+            }
+            // A cancelled subtree refresh may have already invalidated its
+            // old rows. Keep the previous atomic disk snapshot and its journal
+            // receipt so the next startup validates/replays that complete copy.
+            let save_snapshot = state.had_index
+                && !state.watch_interrupted.load(Ordering::Acquire)
+                && !(was_hibernating && state.shutdown_cancel.load(Ordering::Acquire));
             let options = state.scan_options();
             let scope = resume::scope_key(&options).ok();
             let startup_cursors = state
@@ -986,7 +1113,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 .unwrap_or_default();
             let mut name_order_saved = false;
             let prepared_name_bytes =
-                if state.had_index && (state.hibernating || !startup_cursors.is_empty()) {
+                if save_snapshot && (state.hibernating || !startup_cursors.is_empty()) {
                     // A finishing query can still hold a read lock. In that case
                     // keep the normal shutdown snapshot instead of waiting for it.
                     state
@@ -997,16 +1124,18 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 } else {
                     None
                 };
-            if state.had_index
+            if save_snapshot
+                && !(was_hibernating && state.shutdown_cancel.load(Ordering::Acquire))
                 && let Ok(index) = state.index.read()
             {
+                crate::supervisor::exit_trace(&state.config_dir, "worker_save_snapshot_begin");
                 match index.save_with_checksum(&state.config_dir.join("index.db")) {
                     Ok(checksum)
                         if state.index_ready
                             && state.watch_error.is_none()
                             && index.stats.errors == 0 =>
                     {
-                        if state.hibernating {
+                        if state.hibernating && !state.shutdown_cancel.load(Ordering::Acquire) {
                             name_order_saved = applied_seq.is_some()
                                 && failure.is_none()
                                 && prepared_name_bytes.is_some()
@@ -1023,6 +1152,9 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                                 resume::discard_wake_name_order(&state.config_dir);
                             }
                         }
+                        // If Exit arrived during an already-started atomic
+                        // save, the completed database still needs its matching
+                        // durable receipt. Only the live-host wake commit stops.
                         save_startup_receipt(
                             hwnd,
                             &state.config_dir,
@@ -1034,6 +1166,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                     Ok(_) => {}
                     Err(e) => failure = Some(e.context("退出时无法保存索引")),
                 }
+                crate::supervisor::exit_trace(&state.config_dir, "worker_save_snapshot_end");
                 if let Err(e) = crate::index_diagnostics::save_snapshot(
                     &state.config_dir,
                     &index,
@@ -1046,6 +1179,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 }
             }
             if state.hibernating
+                && !state.shutdown_cancel.load(Ordering::Acquire)
                 && failure.is_none()
                 && state.index_ready
                 && state.watch_error.is_none()
@@ -1069,12 +1203,14 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             DestroyWindow(hwnd);
         }
         let state = Box::from_raw(raw).into_inner();
+        let exit_dir = state.config_dir.clone();
         DeleteObject(state.font);
         DeleteObject(state.title_font);
         DeleteObject(state.settings_font);
-        DeleteObject(state.brush);
         DeleteObject(state.edit_brush);
+        crate::supervisor::exit_trace(&exit_dir, "worker_drop_begin");
         drop(state);
+        crate::supervisor::exit_trace(&exit_dir, "worker_drop_end");
         if let Some(e) = failure {
             return Err(e);
         }
@@ -1174,6 +1310,7 @@ impl App {
     unsafe fn create_controls(&mut self) -> Result<()> {
         unsafe {
             self.dpi = GetDpiForWindow(self.hwnd).max(96);
+            self.refresh_motion_preference();
             self.fonts();
             main_style::caption(self.hwnd, self.high_contrast);
             self.child(self.hwnd, "STATIC", "搜索文件或目录", 0, SEARCH_LABEL);
@@ -1249,7 +1386,7 @@ impl App {
             self.child(
                 self.hwnd,
                 "BUTTON",
-                "帮助",
+                "快捷键",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 HELP,
             );
@@ -1587,10 +1724,10 @@ impl App {
             move_to(SETTINGS, buttons + p(226), p(16), p(78), p(38));
 
             move_to(CATEGORY_LABEL, margin, p(69), p(70), p(23));
-            let mut category_left = 95;
+            let mut category_left = CATEGORY_LEFT;
             for (_, id, _, category_width) in CATEGORY_CONTROLS {
                 move_to(id, p(category_left), p(62), p(category_width), p(31));
-                category_left += category_width + 6;
+                category_left += category_width + CATEGORY_GAP;
             }
             move_to(CASE, margin, p(99), p(119), p(28));
             move_to(MATCH_PATH, p(149), p(99), p(137), p(28));
@@ -1666,6 +1803,314 @@ impl App {
         }
     }
 
+    fn motion_enabled(&self) -> bool {
+        self.config.ui_motion && self.motion.system_enabled && !self.high_contrast
+    }
+
+    fn motion_can_run(&self) -> bool {
+        self.motion_enabled()
+            && !self.exiting
+            && self.settings.is_null()
+            && unsafe { self.can_search() && GetForegroundWindow() == self.hwnd }
+    }
+
+    fn refresh_motion_preference(&mut self) {
+        self.motion.system_enabled = main_style::system_motion_enabled();
+        let enabled = self.motion_enabled();
+        if !enabled {
+            self.cancel_motion("policy");
+        }
+        if TRACE_FILE.get().is_some() {
+            unsafe {
+                trace_note(
+                    self.hwnd,
+                    "motion_policy",
+                    serde_json::json!({
+                        "enabled":enabled,
+                        "app_enabled":self.config.ui_motion,
+                        "system_enabled":self.motion.system_enabled,
+                        "high_contrast":self.high_contrast,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn begin_motion(
+        &mut self,
+        track: &str,
+        duration_ms: u32,
+        metadata: impl FnOnce() -> serde_json::Value,
+    ) -> bool {
+        if !self.motion.timer_running {
+            if unsafe { SetTimer(self.hwnd, MOTION_FRAME, ui_motion::FRAME_MS, None) } == 0 {
+                self.motion.clear();
+                return false;
+            }
+            self.motion.timer_running = true;
+            self.motion.frames = 0;
+            self.motion.invalidations = 0;
+            self.motion.paints = 0;
+        }
+        if TRACE_FILE.get().is_some() {
+            let mut details = metadata();
+            details["track"] = track.into();
+            details["duration_ms"] = duration_ms.into();
+            unsafe { trace_note(self.hwnd, "motion_started", details) };
+        }
+        true
+    }
+
+    fn stop_motion_timer(&mut self, reason: Option<&str>) {
+        if !self.motion.timer_running {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, MOTION_FRAME) };
+        self.motion.timer_running = false;
+        if TRACE_FILE.get().is_some() {
+            unsafe {
+                trace_note(
+                    self.hwnd,
+                    if reason.is_some() {
+                        "motion_cancelled"
+                    } else {
+                        "motion_idle"
+                    },
+                    serde_json::json!({
+                        "reason":reason,
+                        "frames":self.motion.frames,
+                        "invalidations":self.motion.invalidations,
+                        "paints":self.motion.paints,
+                        "timer_stopped":true,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn cancel_motion(&mut self, reason: &str) {
+        let dirty = self.motion.clear();
+        if dirty.any() && unsafe { self.can_search() } {
+            self.invalidate_motion(dirty);
+        }
+        self.stop_motion_timer(Some(reason));
+    }
+
+    fn conceal_motion(&mut self, reason: &str) {
+        self.motion.revealed = false;
+        self.motion.query_focused = false;
+        self.motion.last_result = None;
+        self.cancel_motion(reason);
+    }
+
+    fn motion_tick(&mut self) {
+        if !self.motion.timer_running {
+            return;
+        }
+        if !self.motion_can_run() {
+            if unsafe { self.can_search() } {
+                self.cancel_motion("inactive");
+            } else {
+                self.conceal_motion("hide");
+            }
+            return;
+        }
+        self.motion.frames = self.motion.frames.saturating_add(1);
+        let dirty = self.motion.advance(Instant::now());
+        self.invalidate_motion(dirty);
+        if !self.motion.dirty().any() {
+            self.stop_motion_timer(None);
+        }
+    }
+
+    fn reveal_motion(&mut self) {
+        if self.motion.revealed || !unsafe { self.can_search() } {
+            return;
+        }
+        if !self.motion_enabled() {
+            self.motion.revealed = true;
+            return;
+        }
+        if self.motion_can_run() {
+            self.motion.revealed = true;
+            self.motion.show = Some(ui_motion::Timeline::new(Instant::now(), ui_motion::SHOW_MS));
+            self.begin_motion("show", ui_motion::SHOW_MS, || serde_json::json!({}));
+        }
+    }
+
+    fn update_motion_focus(&mut self) {
+        let focused = unsafe { GetFocus() == GetDlgItem(self.hwnd, QUERY as i32) };
+        let previous = std::mem::replace(&mut self.motion.query_focused, focused);
+        if focused == previous {
+            return;
+        }
+        if self.motion_can_run() {
+            let now = Instant::now();
+            let from = self
+                .motion
+                .focus
+                .map_or(f32::from(u8::from(previous)), |track| track.value(now));
+            self.motion.focus = Some(ui_motion::Tween::new(
+                ui_motion::Timeline::new(now, ui_motion::FOCUS_MS),
+                from,
+                f32::from(u8::from(focused)),
+            ));
+            self.begin_motion(
+                "focus",
+                ui_motion::FOCUS_MS,
+                || serde_json::json!({"focused":focused}),
+            );
+        }
+        self.invalidate_motion(ui_motion::Dirty {
+            focus: true,
+            ..Default::default()
+        });
+    }
+
+    fn category_span(category: SearchCategory) -> [i32; 2] {
+        let mut left = CATEGORY_LEFT;
+        for (value, _, _, width) in CATEGORY_CONTROLS {
+            if value == category {
+                return [left + 7, left + width - 7];
+            }
+            left += width + CATEGORY_GAP;
+        }
+        [left, left]
+    }
+
+    fn animate_category(&mut self, previous: SearchCategory, category: SearchCategory) {
+        if self.motion_can_run() {
+            let now = Instant::now();
+            let from = self
+                .motion
+                .category
+                .map_or(Self::category_span(previous), |track| track.value(now));
+            self.motion.category = Some(ui_motion::Slide::new(
+                ui_motion::Timeline::new(now, ui_motion::CATEGORY_MS),
+                from,
+                Self::category_span(category),
+            ));
+            self.begin_motion(
+                "category",
+                ui_motion::CATEGORY_MS,
+                || serde_json::json!({"from":previous.label(),"to":category.label()}),
+            );
+        }
+        self.invalidate_motion(ui_motion::Dirty {
+            category: true,
+            ..Default::default()
+        });
+    }
+
+    fn animate_result(&mut self, generation: u64) {
+        if !self.motion_can_run() {
+            return;
+        }
+        let query = unsafe { text(GetDlgItem(self.hwnd, QUERY as i32)) };
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (
+            query,
+            self.category.label(),
+            self.effective_sort() as u8,
+            self.config.case_sensitive,
+            self.config.match_path,
+            self.config.regex,
+            self.config.chinese_phonetic,
+        )
+            .hash(&mut key);
+        let key = key.finish();
+        if self.motion.last_result.replace(key) == Some(key) || self.motion.result.is_some() {
+            return;
+        }
+        self.motion.result = Some(ui_motion::Timeline::new(
+            Instant::now(),
+            ui_motion::RESULT_MS,
+        ));
+        self.begin_motion(
+            "result",
+            ui_motion::RESULT_MS,
+            || serde_json::json!({"generation":generation}),
+        );
+    }
+
+    fn animated_button_level(&mut self, control: u16, draw: &NMCUSTOMDRAW) -> f32 {
+        let native = main_style::button_level(draw);
+        if !self.motion_can_run() {
+            return f32::from(native);
+        }
+        let Some(slot) = MOTION_BUTTONS.iter().position(|&id| id == control) else {
+            return f32::from(native);
+        };
+        let (value, started) = self.motion.button_level(slot, native, Instant::now());
+        if started
+            && !self.begin_motion(
+                "button",
+                ui_motion::BUTTON_MS,
+                || serde_json::json!({"control_id":control,"native_level":native}),
+            )
+        {
+            return f32::from(native);
+        }
+        if self.motion.timer_running && self.motion.dirty().buttons & (1 << slot) != 0 {
+            self.motion.paints = self.motion.paints.saturating_add(1);
+        }
+        value
+    }
+
+    fn motion_chrome(&self, client: RECT) -> [RECT; 4] {
+        let p = |value| self.scale(value);
+        let strip = |top, bottom| RECT {
+            left: p(MAIN_MARGIN),
+            top: p(top),
+            right: client.right - p(MAIN_MARGIN),
+            bottom: p(bottom),
+        };
+        let mut focus = self.query_frame(client.right);
+        focus.bottom += p(4);
+        [
+            strip(COMMAND_BAND - 1, COMMAND_BAND + 3),
+            focus,
+            strip(94, 98),
+            strip(COMMAND_BAND + 41, COMMAND_BAND + 45),
+        ]
+    }
+
+    fn invalidate_motion(&mut self, dirty: ui_motion::Dirty) {
+        let chromes = [dirty.show, dirty.focus, dirty.category, dirty.result];
+        unsafe {
+            let mut invalidations = 0;
+            if chromes.into_iter().any(|active| active) {
+                let mut client = zeroed();
+                GetClientRect(self.hwnd, &mut client);
+                for (rect, active) in self.motion_chrome(client).into_iter().zip(chromes) {
+                    if active
+                        && RedrawWindow(
+                            self.hwnd,
+                            &rect,
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_ERASE | RDW_NOCHILDREN,
+                        ) != 0
+                    {
+                        invalidations += 1;
+                    }
+                }
+            }
+            for (slot, id) in MOTION_BUTTONS.into_iter().enumerate() {
+                if dirty.buttons & (1 << slot) != 0
+                    && RedrawWindow(
+                        GetDlgItem(self.hwnd, id as i32),
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_NOCHILDREN,
+                    ) != 0
+                {
+                    invalidations += 1;
+                }
+            }
+            self.motion.invalidations = self.motion.invalidations.saturating_add(invalidations);
+        }
+    }
+
     unsafe fn paint_main_background(&self, dc: HDC) {
         unsafe {
             let mut client: RECT = zeroed();
@@ -1726,6 +2171,31 @@ impl App {
             let mut inner_rect = frame;
             InflateRect(&mut inner_rect, -stroke, -stroke);
             main_style::fill(dc, inner_rect, inner);
+            if !self.high_contrast {
+                let now = Instant::now();
+                let [show, mut focus, mut category, result] = self.motion_chrome(client);
+                if let Some(track) = self.motion.show {
+                    main_style::draw_show_sweep(dc, show, track.fraction(now));
+                }
+                focus.top = frame.bottom;
+                let strength = self
+                    .motion
+                    .focus
+                    .map_or(f32::from(u8::from(focused)), |track| track.value(now));
+                main_style::draw_focus_accent(dc, focus, strength);
+                let [left, right] = self
+                    .motion
+                    .category
+                    .map_or(Self::category_span(self.category), |track| track.value(now));
+                category.left = self.scale(left);
+                category.right = self.scale(right);
+                category.top = self.scale(95);
+                category.bottom = self.scale(97);
+                main_style::fill(dc, category, main_style::BLUE);
+                if let Some(track) = self.motion.result {
+                    main_style::draw_result_accent(dc, result, track.fraction(now));
+                }
+            }
         }
     }
 
@@ -1873,7 +2343,7 @@ impl App {
         let mut excluded = self.config.excluded.clone();
         excluded.push(self.config_dir.clone());
         ScanOptions {
-            roots: self.config.roots.clone(),
+            roots: engine::present_roots(&self.config.roots),
             excluded,
             include_hidden: self.config.include_hidden,
         }
@@ -1931,6 +2401,7 @@ impl App {
         let tx = self.tx.clone();
         let target = self.hwnd as usize;
         let cancel = self.cancel.clone();
+        let shutdown_cancel = self.shutdown_cancel.clone();
         let shared = self.index.clone();
         let revision = self.index_revision.clone();
         let journal = self.change_journal.clone();
@@ -1956,7 +2427,7 @@ impl App {
             let tracing = TRACE_FILE.get().is_some();
             let handoff_clock = (tracing && load).then(Instant::now);
             let snapshot = if load {
-                wanwu_search::resume::load_handoff_snapshot(
+                quick_search::resume::load_handoff_snapshot(
                     &resume_client,
                     &options,
                     restore_name_order,
@@ -2060,7 +2531,29 @@ impl App {
             if let Some(durable) = durable {
                 let clock = tracing.then(Instant::now);
                 let recovery = if watch_available {
-                    replay_startup_snapshot(durable, &options, &resume_client, &cancel)
+                    // The durable cursor predates these already-collected
+                    // notifications. USN replay (and scanning volumes without
+                    // cursors) covers them, including a sleeping-host overflow.
+                    // Start a fresh journal BEFORE taking the replay endpoint;
+                    // notifications arriving during/after replay still have to
+                    // be applied before publication. If proof fails, the full
+                    // build below starts after this drain and covers its past.
+                    match journal.lock() {
+                        Ok(mut changes) => {
+                            if let Some(paths) = changes.as_mut() {
+                                paths.clear();
+                            }
+                            drop(changes);
+                            replay_startup_snapshot(
+                                durable,
+                                &options,
+                                &resume_client,
+                                &cancel,
+                                &shutdown_cancel,
+                            )
+                        }
+                        Err(_) => Err(anyhow!("索引变化队列不可用")),
+                    }
                 } else {
                     Err(anyhow!("实时文件监测或元数据辅助进程不可用"))
                 };
@@ -2090,7 +2583,7 @@ impl App {
             } else if directory_index_mode {
                 engine::build(&options, &cancel, &progress).map(|index| (index, Vec::new()))
             } else {
-                wanwu_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
+                quick_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
             };
             let publish = |(mut index, cursors): (Index, Vec<JournalCursor>),
                            from_full_build: bool,
@@ -2124,7 +2617,8 @@ impl App {
                         }
                     }
                     let replay_clock = tracing.then(Instant::now);
-                    let refreshed = index.refresh_changes(paths, &options);
+                    let refreshed =
+                        index.refresh_changes_cancelable(paths, &options, &shutdown_cancel);
                     if tracing {
                         unsafe {
                             trace_note(
@@ -2175,6 +2669,10 @@ impl App {
                     return Err(anyhow!("索引建立已取消"));
                 }
                 if from_full_build {
+                    anyhow::ensure!(
+                        !shutdown_cancel.load(Ordering::Acquire),
+                        "应用正在退出，索引不再保存"
+                    );
                     if tracing {
                         unsafe {
                             trace_note(
@@ -2303,7 +2801,7 @@ impl App {
                 from_full_build = true;
                 durable_recovered = false;
                 result =
-                    wanwu_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
+                    quick_search::elevation::build_for_gui(&options, &data_dir, &cancel, &progress)
                         .and_then(|index| publish(index, true, false));
             }
             let result = result.map_err(|e| format!("建立索引失败：{e:#}"));
@@ -2380,6 +2878,16 @@ impl App {
             }
         }
         if (!self.had_index && !self.category.applications()) || !unsafe { self.can_search() } {
+            return;
+        }
+        if !self.category.applications() && !self.index_ready && !self.indexing {
+            unsafe {
+                self.notice(
+                    self.watch_error
+                        .clone()
+                        .unwrap_or_else(|| "文件索引当前不可用，请重新建立索引后再搜索。".into()),
+                );
+            }
             return;
         }
         if !category_changed && !self.ids.is_empty() {
@@ -2598,7 +3106,7 @@ impl App {
         if self.metadata_session.is_none()
             && !std::env::args().any(|arg| arg == "--directory-index-mode")
         {
-            match wanwu_search::metadata_broker::Session::start(
+            match quick_search::metadata_broker::Session::start(
                 &self.scan_options(),
                 &self.config_dir,
             ) {
@@ -2620,86 +3128,110 @@ impl App {
         let own_prefix = own_dir.clone() + "\\";
         let diagnostic_dir = self.config_dir.clone();
         let journal = self.change_journal.clone();
-        match wanwu_search::resume::RemoteWatcher::start(self.resume_client.clone(), move |batch| {
-            if !batch.errors.is_empty() {
-                let details = batch
-                    .errors
-                    .iter()
-                    .map(|error| {
-                        format!(
-                            "{}（Windows 错误 {}，该根目录的监测已停止）",
-                            error.root.display(),
-                            error.os_error
-                        )
+        let shutdown_cancel = self.shutdown_cancel.clone();
+        let watch_interrupted = self.watch_interrupted.clone();
+        let failure_tx = self.tx.clone();
+        match quick_search::resume::RemoteWatcher::start(
+            self.resume_client.clone(),
+            move |batch| {
+                if shutdown_cancel.load(Ordering::Acquire) {
+                    watch_interrupted.store(true, Ordering::Release);
+                    return Err(anyhow!("应用正在退出，文件变化尚未确认"));
+                }
+                if !batch.errors.is_empty() {
+                    let details = batch
+                        .errors
+                        .iter()
+                        .map(|error| {
+                            format!(
+                                "{}（Windows 错误 {}，该根目录的监测已停止）",
+                                error.root.display(),
+                                error.os_error
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    if tx
+                        .send(UiEvent::WatchFailed(format!("无法监测文件变化：{details}")))
+                        .is_ok()
+                    {
+                        unsafe {
+                            PostMessageW(target as HWND, EVENT, 0, 0);
+                        }
+                    }
+                    return Err(anyhow!("无法监测文件变化：{details}"));
+                }
+                let paths = batch
+                    .changes
+                    .into_iter()
+                    .filter(|change| {
+                        let key = lexical_key(&change.path);
+                        key != own_dir && !key.starts_with(&own_prefix)
                     })
-                    .collect::<Vec<_>>()
-                    .join("；");
-                if tx
-                    .send(UiEvent::WatchFailed(format!("无法监测文件变化：{details}")))
-                    .is_ok()
+                    .collect::<Vec<_>>();
+                if paths.is_empty() {
+                    return Ok(());
+                }
                 {
-                    unsafe {
-                        PostMessageW(target as HWND, EVENT, 0, 0);
+                    let mut changes = journal.lock().map_err(|_| anyhow!("索引变化队列不可用"))?;
+                    if let Some(pending) = changes.as_mut() {
+                        if pending.len() == options.roots.len()
+                            && pending.iter().zip(&options.roots).all(|(change, root)| {
+                                change.kind == crate::watch::ChangeKind::Rescan
+                                    && change.path == *root
+                            })
+                        {
+                            return Ok(());
+                        }
+                        pending.extend(paths);
+                        if pending.len() > 4096 {
+                            *pending = crate::watch::coalesce_changes(std::mem::take(pending));
+                        }
+                        if pending.len() > 65536 {
+                            *pending = options
+                                .roots
+                                .iter()
+                                .cloned()
+                                .map(|path| crate::watch::Change {
+                                    path,
+                                    kind: crate::watch::ChangeKind::Rescan,
+                                })
+                                .collect();
+                        }
+                        return Ok(());
                     }
                 }
-            }
-            let paths = batch
-                .changes
-                .into_iter()
-                .filter(|change| {
-                    let key = lexical_key(&change.path);
-                    key != own_dir && !key.starts_with(&own_prefix)
-                })
-                .collect::<Vec<_>>();
-            if paths.is_empty() {
-                return;
-            }
-            if let Ok(mut changes) = journal.lock()
-                && let Some(pending) = changes.as_mut()
-            {
-                if pending.len() == options.roots.len()
-                    && pending.iter().zip(&options.roots).all(|(change, root)| {
-                        change.kind == crate::watch::ChangeKind::Rescan && change.path == *root
-                    })
-                {
-                    return;
+                let tracing = TRACE_FILE.get().is_some();
+                let batch_id = if tracing {
+                    WATCH_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    0
+                };
+                if tracing {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "watch_wait_write_lock",
+                            serde_json::json!({"batch_id":batch_id,"count":paths.len(),"sampled_changes":paths.iter().take(8).map(|change|serde_json::json!({"kind":format!("{:?}",change.kind),"path":change.path.to_string_lossy(),"path_was_lossy":change.path.to_str().is_none()})).collect::<Vec<_>>()}),
+                        );
+                    }
                 }
-                pending.extend(paths);
-                if pending.len() > 4096 {
-                    *pending = crate::watch::coalesce_changes(std::mem::take(pending));
+                let write_wait = tracing.then(Instant::now);
+                let result = (|| {
+                loop {
+                    if shutdown_cancel.load(Ordering::Acquire) {
+                        watch_interrupted.store(true, Ordering::Release);
+                        return Err("应用正在退出，文件变化尚未确认".to_owned());
+                    }
+                    match index.try_write() {
+                        Ok(index) => return Ok(index),
+                        Err(TryLockError::Poisoned(_)) => {
+                            return Err("文件变化监测无法取得索引锁。".to_owned());
+                        }
+                        Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+                    }
                 }
-                if pending.len() > 65536 {
-                    *pending = options
-                        .roots
-                        .iter()
-                        .cloned()
-                        .map(|path| crate::watch::Change {
-                            path,
-                            kind: crate::watch::ChangeKind::Rescan,
-                        })
-                        .collect();
-                }
-                return;
-            }
-            let tracing = TRACE_FILE.get().is_some();
-            let batch_id = if tracing {
-                WATCH_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            } else {
-                0
-            };
-            if tracing {
-                unsafe {
-                    trace_note(
-                        target as HWND,
-                        "watch_wait_write_lock",
-                        serde_json::json!({"batch_id":batch_id,"count":paths.len(),"sampled_changes":paths.iter().take(8).map(|change|serde_json::json!({"kind":format!("{:?}",change.kind),"path":change.path.to_string_lossy(),"path_was_lossy":change.path.to_str().is_none()})).collect::<Vec<_>>()}),
-                    );
-                }
-            }
-            let write_wait = tracing.then(Instant::now);
-            let result = index
-                .write()
-                .map_err(|_| "文件变化监测无法取得索引锁。".to_owned())
+            })()
                 .and_then(|mut index| {
                     if tracing {
                         unsafe { trace_note(target as HWND, "watch_acquired_write_lock", serde_json::json!({"batch_id":batch_id,"wait_ms":write_wait.map(|clock|clock.elapsed().as_secs_f64()*1000.0)})); }
@@ -2707,8 +3239,12 @@ impl App {
                     let refresh_clock = tracing.then(Instant::now);
                     let before = index.stats.errors;
                     let updated = index
-                        .refresh_changes_with_impact(&paths, &options)
+                        .refresh_changes_with_snapshots_cancelable(&paths, &options, &shutdown_cancel)
                         .map_err(|e| format!("更新文件变化失败：{e:#}"));
+                    if shutdown_cancel.load(Ordering::Acquire) {
+                        watch_interrupted.store(true, Ordering::Release);
+                        return Err("应用正在退出，文件变化尚未确认".into());
+                    }
                     if tracing {
                         unsafe { trace_note(target as HWND, "watch_refresh_finished", serde_json::json!({"batch_id":batch_id,"refresh_ms":refresh_clock.map(|clock|clock.elapsed().as_secs_f64()*1000.0),"succeeded":updated.is_ok(),"errors_before":before,"errors_after":index.stats.errors})); }
                     }
@@ -2722,33 +3258,54 @@ impl App {
                         )
                         .map_err(|e| format!("保存索引诊断失败：{e:#}"))?;
                     }
-                    updated.map(|impact| WatchUpdate {
+                    let updated = updated.and_then(|value| {
+                        if index.stats.errors > before {
+                            Err("文件变化未能完整读取，请重新建立索引。".into())
+                        } else {
+                            Ok(value)
+                        }
+                    });
+                    updated.map(|(impact, snapshots)| WatchUpdate {
                         batch_id,
                         parents: match impact {
-                            ChangeImpact::Parents(parents) => parents
+                            ChangeImpact::Parents(parents) | ChangeImpact::Direct(parents) => parents
                                 .into_iter()
                                 .map(|parent| index.directory_path(parent).map(str::to_owned))
                                 .collect(),
                             ChangeImpact::Unknown => None,
                         },
+                        snapshots: snapshots.map(Box::new),
                         counts: IndexCounts::read(&index),
                     })
                 });
-            if tracing {
-                unsafe {
-                    trace_note(
-                        target as HWND,
-                        "watch_released_write_lock",
-                        serde_json::json!({"batch_id":batch_id,"succeeded":result.is_ok()}),
-                    );
+                if tracing {
+                    unsafe {
+                        trace_note(
+                            target as HWND,
+                            "watch_released_write_lock",
+                            serde_json::json!({"batch_id":batch_id,"succeeded":result.is_ok()}),
+                        );
+                    }
                 }
-            }
-            if tx.send(UiEvent::Changed(result)).is_ok() {
-                unsafe {
-                    PostMessageW(target as HWND, EVENT, 0, 0);
+                let failure = result.as_ref().err().cloned();
+                if tx.send(UiEvent::Changed(result)).is_ok() {
+                    unsafe {
+                        PostMessageW(target as HWND, EVENT, 0, 0);
+                    }
                 }
-            }
-        }) {
+                match failure {
+                    Some(error) => Err(anyhow!(error)),
+                    None => Ok(()),
+                }
+            },
+            move |error| {
+                if failure_tx.send(UiEvent::WatchFailed(error)).is_ok() {
+                    unsafe {
+                        PostMessageW(target as HWND, EVENT, 0, 0);
+                    }
+                }
+            },
+        ) {
             Ok(watcher) => self.remote_watcher = Some(watcher),
             Err(e) => {
                 self.watch_error = Some(format!("无法监测文件变化：{e:#}"));
@@ -2825,27 +3382,55 @@ impl App {
                 UiEvent::Changed(result) => match result {
                     Ok(_) if self.category.applications() => {}
                     Ok(update) => {
-                        let skip = self.index_ready
-                            && update.parents.as_ref().is_some_and(|parents| {
-                                self.result_scope
-                                    .as_ref()
-                                    .is_some_and(|(generation, scope)| {
-                                        *generation == self.generation
-                                            && match scope {
-                                                SearchRefreshScope::Dynamic => false,
-                                                SearchRefreshScope::AnyParent => parents.is_empty(),
-                                                SearchRefreshScope::ExactParent(scope) => parents
-                                                    .iter()
-                                                    .all(|parent| !scope.matches(parent)),
+                        let query_unchanged = self.index_ready
+                            && self
+                                .result_scope
+                                .as_ref()
+                                .is_some_and(|(generation, scope)| {
+                                    *generation == self.generation
+                                        && !matches!(scope, SearchRefreshScope::Dynamic)
+                                });
+                        let candidate_relevant = if query_unchanged {
+                            update.snapshots.as_ref().and_then(|snapshots| {
+                                let options = SearchOptions {
+                                    case_sensitive: self.config.case_sensitive,
+                                    match_path: self.config.match_path,
+                                    regex: self.config.regex,
+                                    phonetic: self.config.chinese_phonetic,
+                                    files_only: false,
+                                    folders_only: self.category == SearchCategory::Folders,
+                                    sort: self.effective_sort(),
+                                };
+                                query::refresh_changes_affect_query(
+                                    snapshots,
+                                    &unsafe { text(GetDlgItem(self.hwnd, QUERY as i32)) },
+                                    &options,
+                                    self.category.exe_scope(),
+                                )
+                                .ok()
+                            })
+                        } else {
+                            None
+                        };
+                        let skip = query_unchanged
+                            && (candidate_relevant == Some(false)
+                                || update.parents.as_ref().is_some_and(|parents| {
+                                    self.result_scope
+                                        .as_ref()
+                                        .is_some_and(|(_, scope)| match scope {
+                                            SearchRefreshScope::Dynamic => false,
+                                            SearchRefreshScope::AnyParent => parents.is_empty(),
+                                            SearchRefreshScope::ExactParent(scope) => {
+                                                parents.iter().all(|parent| !scope.matches(parent))
                                             }
-                                    })
-                            });
+                                        })
+                                }));
                         unsafe {
                             if TRACE_FILE.get().is_some() {
                                 trace_note(
                                     self.hwnd,
                                     "watch_search_refresh",
-                                    serde_json::json!({"batch_id":update.batch_id,"scheduled":!skip,"affected_parents":update.parents.as_ref().map(Vec::len)}),
+                                    serde_json::json!({"batch_id":update.batch_id,"scheduled":!skip,"affected_parents":update.parents.as_ref().map(Vec::len),"candidate_relevant":candidate_relevant,"candidate_rows":update.snapshots.as_ref().map(|snapshots|[snapshots.before.entries().len(),snapshots.after.entries().len()])}),
                                 );
                             }
                             if skip {
@@ -2857,6 +3442,7 @@ impl App {
                     }
                     Err(e) => unsafe {
                         self.index_ready = false;
+                        self.watch_error = Some(e.clone());
                         self.notice(e);
                     },
                 },
@@ -3040,8 +3626,9 @@ impl App {
         }
     }
     unsafe fn select_category(&mut self, category: SearchCategory, request: bool) {
-        let changed = self.category != category;
-        let labels_changed = self.category.applications() != category.applications();
+        let previous = self.category;
+        let changed = previous != category;
+        let labels_changed = previous.applications() != category.applications();
         self.category = category;
         unsafe {
             for (value, id, _, _) in CATEGORY_CONTROLS {
@@ -3060,6 +3647,7 @@ impl App {
                 self.notice(error.to_string());
             }
             if changed && request {
+                self.animate_category(previous, category);
                 self.queue_search();
             }
         }
@@ -3081,6 +3669,7 @@ impl App {
                 }
                 HIDE => {
                     if self.tray_ok {
+                        self.conceal_motion("hide");
                         self.defer_search();
                         trace_note(
                             self.hwnd,
@@ -3181,19 +3770,23 @@ impl App {
                     }
                 }
                 HELP => {
-                    let method = if std::env::args().any(|arg| arg == "--directory-index-mode") {
-                        "当前为目录索引测试模式，不请求管理员权限。"
-                    } else {
-                        "初建或重建通过管理员辅助进程读取 NTFS；窗口与文件操作按普通权限运行。不能访问或不支持的卷会记录回退。"
-                    };
-                    let version = VERSION.strip_suffix(".0").unwrap_or(VERSION);
-                    let help = format!(
-                        "极搜 {version} · 独立 Rust 版本\n\n输入名称或路径即可搜索，按当前筛选完整显示结果，可滚动查看全部项目。\nCtrl+F：搜索框；F5：重建索引；Ctrl+,：设置。\n默认结果排序可在设置中选择。Ctrl+1～4 依次按自然名称、所在目录、大小、修改时间升序排序。\n列标题获得焦点后，可用左右方向键选择，按 Enter 或空格排序。\n选中结果后 Enter 打开，Ctrl+C 复制完整路径。\n\n{method}\n本程序未使用 Everything 搜索引擎；读取失败次数及实际索引方式会记录。\n搜索语法及功能支持范围请见随附说明与测试报告。"
-                    );
+                    let help = "Ctrl+F　定位并全选搜索框\n\
+                        Enter　执行搜索（搜索框中）\n\
+                        Enter　打开选中项（结果列表中）\n\
+                        Ctrl+C　复制完整路径（结果列表中）\n\
+                        F5　重建索引\n\
+                        Ctrl+,　打开设置\n\
+                        Ctrl+1　按自然名称排序\n\
+                        Ctrl+2　按所在目录排序\n\
+                        Ctrl+3　按大小排序\n\
+                        Ctrl+4　按修改时间排序\n\
+                        ← / →　选择排序列（列标题聚焦时）\n\
+                        Enter / Space　按所选列排序（列标题聚焦时）\n\
+                        F1　查看快捷键";
                     MessageBoxW(
                         self.hwnd,
-                        wide(&help).as_ptr(),
-                        wide("极搜 · 使用说明与关于").as_ptr(),
+                        wide(help).as_ptr(),
+                        wide("极搜 · 快捷键").as_ptr(),
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
@@ -3249,6 +3842,8 @@ impl App {
                 );
             }
             SetFocus(GetDlgItem(self.hwnd, QUERY as i32));
+            self.reveal_motion();
+            self.update_motion_focus();
             if let Some(clock) = clock {
                 trace_note(
                     self.hwnd,
@@ -3305,7 +3900,7 @@ impl App {
             }
             let s = self.dpi as i32;
             let width = 700 * s / 96;
-            let height = 676 * s / 96;
+            let height = 580 * s / 96;
             let state = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
             self.settings = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
@@ -3348,13 +3943,7 @@ impl App {
     unsafe fn create_settings(&mut self, hwnd: HWND) {
         unsafe {
             self.settings_autostart_initial = autostart_enabled();
-            self.child(
-                hwnd,
-                "STATIC",
-                "索引根目录（多个完整路径用 | 分隔）(&R)",
-                0,
-                2101,
-            );
+            self.child(hwnd, "STATIC", "索引目录（用 | 分隔）(&R)", 0, 2101);
             let roots = self
                 .config
                 .roots
@@ -3369,13 +3958,7 @@ impl App {
                 WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 ROOTS,
             );
-            self.child(
-                hwnd,
-                "STATIC",
-                "排除目录（多个完整路径用 | 分隔）(&E)",
-                0,
-                2102,
-            );
+            self.child(hwnd, "STATIC", "排除目录（用 | 分隔）(&E)", 0, 2102);
             let excluded = self
                 .config
                 .excluded
@@ -3413,6 +3996,7 @@ impl App {
                     "启用小鹤双拼和首字母检索(&P)",
                     self.config.chinese_phonetic,
                 ),
+                (UI_MOTION, "启用界面动效(&M)", self.config.ui_motion),
             ] {
                 check(
                     self.child(
@@ -3425,13 +4009,6 @@ impl App {
                     value,
                 );
             }
-            self.child(
-                hwnd,
-                "STATIC",
-                "修改范围后自动重建；登录启动时隐藏主窗。中文检索示例：if 匹配陈、趁、辰；cc 匹配陈辰。",
-                0,
-                2103,
-            );
             self.child(hwnd, "STATIC", "默认结果排序", 0, DEFAULT_SORT_LABEL);
             for (id, label, sort, group) in [
                 (
@@ -3452,13 +4029,7 @@ impl App {
                     self.config.default_sort == sort,
                 );
             }
-            self.child(
-                hwnd,
-                "STATIC",
-                "后台可见时释放等待（秒）(&B)",
-                WS_GROUP,
-                2112,
-            );
+            self.child(hwnd, "STATIC", "后台休眠等待（秒）(&B)", WS_GROUP, 2112);
             self.child(
                 hwnd,
                 "EDIT",
@@ -3466,20 +4037,13 @@ impl App {
                 WS_TABSTOP | ES_NUMBER as u32,
                 BACKGROUND_SECONDS,
             );
-            self.child(hwnd, "STATIC", "最小化或托盘时释放等待（秒）(&N)", 0, 2113);
+            self.child(hwnd, "STATIC", "最小化或托盘休眠等待（秒）(&N)", 0, 2113);
             self.child(
                 hwnd,
                 "EDIT",
                 &self.config.tray_release_seconds.to_string(),
                 WS_TABSTOP | ES_NUMBER as u32,
                 TRAY_SECONDS,
-            );
-            self.child(
-                hwnd,
-                "STATIC",
-                "缓冲期后仅保留轻量唤醒进程；文件变化通知溢出时，唤醒后会重新校验索引。",
-                0,
-                2114,
             );
             self.child(hwnd, "STATIC", "", 0, SETTING_STATUS);
             self.child(
@@ -3506,28 +4070,28 @@ impl App {
             GetClientRect(hwnd, &mut rect);
             let width = rect.right;
             let place = |id: u16, x: i32, y: i32, w: i32, h: i32| {
-                MoveWindow(GetDlgItem(hwnd, id as i32), p(x), p(y), w, h, 1);
+                MoveWindow(GetDlgItem(hwnd, id as i32), p(x), p(y), w, h, 0);
             };
             place(2101, 20, 16, width - p(40), p(24));
             place(ROOTS, 20, 42, width - p(40), p(30));
             place(2102, 20, 80, width - p(40), p(24));
             place(EXCLUDED, 20, 106, width - p(40), p(30));
-            for (i, id) in [HIDDEN, CLOSE_TRAY, START_HIDDEN, WATCH, AUTOSTART, PHONETIC]
+            for (i, id) in [HIDDEN, CLOSE_TRAY, START_HIDDEN, WATCH, AUTOSTART]
                 .into_iter()
                 .enumerate()
             {
                 place(id, 20, 146 + i as i32 * 28, width - p(40), p(26));
             }
-            place(2103, 20, 320, width - p(40), p(44));
-            place(DEFAULT_SORT_LABEL, 20, 372, p(134), p(30));
-            place(DEFAULT_SORT_PRIORITY, 163, 370, p(156), p(30));
-            place(DEFAULT_SORT_NATURAL, 327, 370, p(180), p(30));
-            place(2112, 20, 408, p(400), p(30));
-            place(BACKGROUND_SECONDS, 450, 408, p(100), p(30));
-            place(2113, 20, 446, p(410), p(30));
-            place(TRAY_SECONDS, 450, 446, p(100), p(30));
-            place(2114, 20, 484, width - p(40), p(44));
-            place(SETTING_STATUS, 20, 536, width - p(40), p(44));
+            place(PHONETIC, 20, 286, p(330), p(26));
+            place(UI_MOTION, 372, 286, width - p(392), p(26));
+            place(DEFAULT_SORT_LABEL, 20, 328, p(134), p(30));
+            place(DEFAULT_SORT_PRIORITY, 163, 326, p(156), p(30));
+            place(DEFAULT_SORT_NATURAL, 327, 326, p(180), p(30));
+            place(2112, 20, 364, p(400), p(30));
+            place(BACKGROUND_SECONDS, 450, 364, p(100), p(30));
+            place(2113, 20, 402, p(410), p(30));
+            place(TRAY_SECONDS, 450, 402, p(100), p(30));
+            place(SETTING_STATUS, 20, 442, width - p(40), p(44));
             let y = rect.bottom - p(48);
             MoveWindow(
                 GetDlgItem(hwnd, SAVE as i32),
@@ -3535,7 +4099,7 @@ impl App {
                 y,
                 p(152),
                 p(32),
-                1,
+                0,
             );
             MoveWindow(
                 GetDlgItem(hwnd, CANCEL as i32),
@@ -3543,7 +4107,13 @@ impl App {
                 y,
                 p(88),
                 p(32),
-                1,
+                0,
+            );
+            RedrawWindow(
+                hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
             );
         }
     }
@@ -3592,6 +4162,7 @@ impl App {
             next.start_hidden = checked(GetDlgItem(hwnd, START_HIDDEN as i32));
             next.watch_changes = checked(GetDlgItem(hwnd, WATCH as i32));
             next.chinese_phonetic = checked(GetDlgItem(hwnd, PHONETIC as i32));
+            next.ui_motion = checked(GetDlgItem(hwnd, UI_MOTION as i32));
             next.default_sort = match (
                 checked(GetDlgItem(hwnd, DEFAULT_SORT_PRIORITY as i32)),
                 checked(GetDlgItem(hwnd, DEFAULT_SORT_NATURAL as i32)),
@@ -3662,7 +4233,11 @@ impl App {
             let watch_changed = next.watch_changes != self.config.watch_changes;
             let phonetic_changed = next.chinese_phonetic != self.config.chinese_phonetic;
             let sort_changed = next.default_sort != self.config.default_sort;
+            let motion_changed = next.ui_motion != self.config.ui_motion;
             self.config = next;
+            if motion_changed {
+                self.refresh_motion_preference();
+            }
             self.search_settings_error = None;
             self.close_settings();
             self.notice("设置已保存并生效。".into());
@@ -4020,7 +4595,7 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
         if let Some(mut details) = ticket.trace_details
             && let Ok(mut render) = serde_json::to_value(completion)
         {
-            render["contract"] = "wanwu.win32-paint-dwm.v1".into();
+            render["contract"] = "quicksearch.win32-paint-dwm.v1".into();
             render["ticket"] = ticket.ticket.into();
             render["ordinary_path"] = true.into();
             render["identity_match"] = true.into();
@@ -4038,12 +4613,55 @@ unsafe fn complete_presentation(hwnd: HWND, ptr: *mut RefCell<App>) -> LRESULT {
             details["render_completion"] = render;
             trace_note(hwnd, "search_presented", details);
         }
+        if let Ok(mut app) = (*ptr).try_borrow_mut()
+            && app.generation == ticket.generation
+        {
+            app.animate_result(ticket.generation);
+        }
         0
+    }
+}
+
+// Native controls can request their colors synchronously while App is borrowed
+// by SetWindowText or layout. Keep their palette independent of that borrow.
+unsafe fn native_control_color(
+    message: u32,
+    dc: HDC,
+    control: HWND,
+    settings: bool,
+) -> Option<LRESULT> {
+    if !matches!(
+        message,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+    ) {
+        return None;
+    }
+    unsafe {
+        if main_style::high_contrast() {
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+            return Some(GetSysColorBrush(COLOR_WINDOW) as isize);
+        }
+        let background = if settings || message == WM_CTLCOLOREDIT {
+            main_style::WHITE
+        } else {
+            match GetDlgCtrlID(control) as u16 {
+                RESULTS_LABEL | QUERY => main_style::WHITE,
+                OPEN | FOLDER | COPY | EXIT | STATUS | KEYBOARD_HINT => main_style::BOTTOM,
+                _ => main_style::TOP,
+            }
+        };
+        SetTextColor(dc, main_style::TEXT);
+        SetBkColor(dc, background);
+        Some(main_style::brush(dc, background) as isize)
     }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(color) = native_control_color(message, w as HDC, l as HWND, false) {
+            return color;
+        }
         if message == CONTROL && TRACE_FILE.get().is_some() {
             trace_note(hwnd, "control_received", serde_json::json!({"command":w}));
         }
@@ -4067,24 +4685,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             // No external message carries a pointer, generation or data to use.
             return complete_presentation(hwnd, ptr);
         }
-        if message == WM_COMMAND
+        let query_focus_message = message == WM_COMMAND
             && (w & 0xffff) as u16 == QUERY
             && matches!((w >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS)
-        {
-            let mut rect: RECT = zeroed();
-            GetWindowRect(l as HWND, &mut rect);
-            MapWindowPoints(null_mut(), hwnd, (&mut rect as *mut RECT).cast(), 2);
-            let inset = (GetDpiForWindow(hwnd) / 4) as i32;
-            InflateRect(&mut rect, inset, inset);
-            InvalidateRect(hwnd, &rect, 1);
-        }
+            && l as HWND == GetDlgItem(hwnd, QUERY as i32);
         let Ok(mut app) = (*ptr).try_borrow_mut() else {
+            if message == EVENT || (message == WM_TIMER && w == EVENT_RETRY) {
+                // Modal/native callbacks may pump this wake while another
+                // App operation is still borrowed. The channel owns the
+                // event; retain a bounded timer wake rather than losing it.
+                SetTimer(hwnd, EVENT_RETRY, 20, None);
+                return 0;
+            }
             if message == WM_NOTIFY {
                 crate::presentation::notification_unavailable(hwnd);
             }
             trace_header_notification("main", hwnd, hwnd, message, l, true);
             if message == HEADER_SORT {
                 defer_header_sort(hwnd, w);
+                return 0;
+            }
+            if query_focus_message {
+                PostMessageW(hwnd, MOTION_FOCUS, 0, 0);
                 return 0;
             }
             return DefWindowProcW(hwnd, message, w, l);
@@ -4114,15 +4736,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_SIZE => {
                 app.layout();
                 if w as u32 == SIZE_MINIMIZED {
+                    app.conceal_motion("minimized");
                     app.defer_search();
-                } else if app.search_dirty && app.can_search() {
-                    app.queue_search();
+                } else {
+                    app.reveal_motion();
+                    if app.search_dirty && app.can_search() {
+                        app.queue_search();
+                    }
                 }
                 0
             }
             WM_SHOWWINDOW => {
                 if w == 0 {
+                    app.conceal_motion("hide");
                     app.defer_search();
+                } else {
+                    app.reveal_motion();
+                }
+                default_window_proc(app, hwnd, message, w, l)
+            }
+            WM_ACTIVATE => {
+                if (w & 0xffff) as u32 == WA_INACTIVE {
+                    app.cancel_motion("inactive");
+                } else {
+                    app.reveal_motion();
+                    app.update_motion_focus();
                 }
                 default_window_proc(app, hwnd, message, w, l)
             }
@@ -4135,6 +4773,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 0
             }
             WM_DPICHANGED => {
+                app.cancel_motion("dpi_changed");
                 app.dpi = (w & 0xffff) as u32;
                 let rect = &*(l as *const RECT);
                 SetWindowPos(
@@ -4153,6 +4792,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 app.high_contrast = main_style::high_contrast();
+                app.refresh_motion_preference();
                 main_style::caption(hwnd, app.high_contrast);
                 app.result_colors(GetDlgItem(hwnd, RESULTS as i32));
                 RedrawWindow(
@@ -4187,7 +4827,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             WM_COMMAND => {
                 let id = (w & 0xffff) as u16;
                 let code = ((w >> 16) & 0xffff) as u16;
-                if id == QUERY && code == EN_CHANGE as u16 {
+                if query_focus_message {
+                    app.update_motion_focus();
+                } else if id == QUERY && code == EN_CHANGE as u16 {
                     app.pending_presentation = None;
                     KillTimer(hwnd, PRESENTATION_RETRY);
                     app.generation = app.generation.wrapping_add(1);
@@ -4197,6 +4839,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 } else if code == BN_CLICKED as u16 {
                     app.act(id);
                 }
+                0
+            }
+            MOTION_FOCUS => {
+                app.update_motion_focus();
+                0
+            }
+            WM_TIMER if w == MOTION_FRAME => {
+                app.motion_tick();
                 0
             }
             WM_TIMER if w == DEBOUNCE => {
@@ -4212,6 +4862,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 0
             }
             EVENT => {
+                KillTimer(hwnd, EVENT_RETRY);
+                app.events();
+                0
+            }
+            WM_TIMER if w == EVENT_RETRY => {
+                KillTimer(hwnd, EVENT_RETRY);
                 app.events();
                 0
             }
@@ -4248,6 +4904,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     }
                     3 => {
                         app.exiting = true;
+                        app.defer_search();
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                     _ => app.show(),
@@ -4270,7 +4927,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         let draw = &*(l as *const NMCUSTOMDRAW);
                         if draw.dwDrawStage == CDDS_PREPAINT && draw.uItemState & CDIS_DISABLED == 0
                         {
-                            main_style::draw_button(draw, style, app.font, app.dpi);
+                            let level = app.animated_button_level(header.idFrom as u16, draw);
+                            main_style::draw_button(draw, style, app.font, app.dpi, level);
                             return CDRF_SKIPDEFAULT as LRESULT;
                         }
                         return CDRF_DODEFAULT as LRESULT;
@@ -4367,41 +5025,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 }
                 0
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let dc = w as HDC;
-                if app.high_contrast {
-                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                    SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                    return GetSysColorBrush(COLOR_WINDOW) as isize;
-                }
-                let background = match GetDlgCtrlID(l as HWND) as u16 {
-                    RESULTS_LABEL => main_style::WHITE,
-                    OPEN | FOLDER | COPY | EXIT | STATUS | KEYBOARD_HINT => main_style::BOTTOM,
-                    _ => main_style::TOP,
-                };
-                SetTextColor(dc, main_style::TEXT);
-                SetBkColor(dc, background);
-                main_style::brush(dc, background) as isize
-            }
-            WM_CTLCOLOREDIT => {
-                let dc = w as HDC;
-                if app.high_contrast {
-                    SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-                    SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-                    return GetSysColorBrush(COLOR_WINDOW) as isize;
-                }
-                SetTextColor(dc, main_style::TEXT);
-                SetBkColor(dc, main_style::WHITE);
-                app.edit_brush as isize
-            }
             WM_ERASEBKGND => {
                 app.paint_main_background(w as HDC);
+                if app.motion.timer_running {
+                    app.motion.paints = app.motion.paints.saturating_add(1);
+                }
                 1
             }
             WM_CLOSE => {
                 if !app.settings.is_null() && !app.exiting {
                     SetForegroundWindow(app.settings);
                 } else if app.config.close_to_tray && app.tray_ok && !app.exiting {
+                    app.conceal_motion("hide");
                     app.defer_search();
                     trace_note(
                         hwnd,
@@ -4423,6 +5058,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     } else {
                         None
                     };
+                    if !app.hibernating {
+                        app.shutdown_cancel.store(true, Ordering::Release);
+                    }
+                    app.defer_search();
                     drop(app);
                     DestroyWindow(hwnd);
                 }
@@ -4432,6 +5071,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.pending_presentation = None;
                 KillTimer(hwnd, PRESENTATION_RETRY);
                 app.exiting = true;
+                app.cancel_motion("close");
                 app.cancel.store(true, Ordering::Release);
                 app.close_settings();
                 PostQuitMessage(0);
@@ -4448,6 +5088,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 }
 unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(color) = native_control_color(message, w as HDC, l as HWND, true) {
+            return color;
+        }
         trace_window_message("settings", hwnd, message, w, l);
         if message == WM_NCCREATE {
             let create = &*(l as *const CREATESTRUCTW);
@@ -4475,20 +5118,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                 }
                 0
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                SetTextColor(w as HDC, INK);
-                SetBkColor(w as HDC, PAPER);
-                app.brush as isize
-            }
-            WM_CTLCOLOREDIT => {
-                SetTextColor(w as HDC, INK);
-                SetBkColor(w as HDC, WHITE);
-                app.edit_brush as isize
-            }
             WM_ERASEBKGND => {
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
-                FillRect(w as HDC, &r, app.brush);
+                FillRect(
+                    w as HDC,
+                    &r,
+                    if app.high_contrast {
+                        GetSysColorBrush(COLOR_WINDOW)
+                    } else {
+                        app.edit_brush
+                    },
+                );
                 1
             }
             WM_CLOSE => {

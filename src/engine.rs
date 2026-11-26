@@ -180,16 +180,34 @@ pub struct IndexDiagnostic {
 pub enum ChangeImpact {
     /// Indexed rows changed only in these parent directories. Empty means no row changes.
     Parents(Vec<u32>),
+    /// Internal collection mode. Any indirect scan downgrades it to Parents.
+    #[doc(hidden)]
+    Direct(Vec<u32>),
     /// The batch may affect arbitrary results, for example after a root rescan.
     Unknown,
 }
 
+/// Short-lived bounded views used to compare visible query matches around a change batch.
+#[derive(Debug)]
+pub struct RefreshSnapshots {
+    pub before: Index,
+    pub after: Index,
+    pub before_ids: Vec<u32>,
+    pub after_ids: Vec<u32>,
+}
+
 impl ChangeImpact {
     fn mark_parent(&mut self, parent: u32) {
-        if let Self::Parents(parents) = self
+        if let Self::Parents(parents) | Self::Direct(parents) = self
             && parents.last() != Some(&parent)
         {
             parents.push(parent);
+        }
+    }
+
+    fn indirect(&mut self) {
+        if let Self::Direct(parents) = self {
+            *self = Self::Parents(std::mem::take(parents));
         }
     }
 }
@@ -332,6 +350,32 @@ impl Default for ScanOptions {
             excluded: Vec::new(),
             include_hidden: true,
         }
+    }
+}
+
+/// 过滤当前不存在的索引根（如已拔出的移动硬盘、已卸载的盘符）。
+/// 其余根照常建立索引和监测；盘符重新出现后范围随之变化并触发重建。
+/// 全部根都不存在时原样返回，由建立索引流程报告明确错误。
+pub fn present_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let present: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| root_present(root))
+        .cloned()
+        .collect();
+    if present.is_empty() {
+        roots.to_vec()
+    } else {
+        present
+    }
+}
+
+fn root_present(root: &Path) -> bool {
+    match fs::metadata(root) {
+        Ok(_) => true,
+        // 2/3：文件或路径不存在；15：找不到驱动器；21：设备未就绪；
+        // 53/67：网络路径或共享名不存在。权限不足等其他错误保留该根，照常记录失败。
+        Err(error) => !(error.kind() == std::io::ErrorKind::NotFound
+            || matches!(error.raw_os_error(), Some(2 | 3 | 15 | 21 | 53 | 67))),
     }
 }
 
@@ -1425,6 +1469,7 @@ impl Index {
     }
 
     fn invalidate_subtree(&mut self, path: &str, impact: &mut ChangeImpact) {
+        impact.indirect();
         let trace_started = refresh_trace_started();
         let deleted_before = self.incremental.deleted_count;
         #[cfg(windows)]
@@ -1550,7 +1595,13 @@ impl Index {
     /// 目录变化只重扫该子树；不会因单个文件事件重建整个索引。
     pub fn refresh_paths(&mut self, paths: &[PathBuf], options: &ScanOptions) -> Result<()> {
         prepare_path_keys()?;
-        self.refresh_paths_inner(paths, options, true, &mut ChangeImpact::Unknown)
+        self.refresh_paths_inner(
+            paths,
+            options,
+            true,
+            &mut ChangeImpact::Unknown,
+            &AtomicBool::new(false),
+        )
     }
 
     /// Typed kernel notifications. A known directory's ordinary metadata event
@@ -1561,7 +1612,18 @@ impl Index {
         changes: &[crate::watch::Change],
         options: &ScanOptions,
     ) -> Result<()> {
-        self.refresh_changes_inner(changes, options, &mut ChangeImpact::Unknown)
+        self.refresh_changes_cancelable(changes, options, &AtomicBool::new(false))
+    }
+
+    /// Cancellation can leave an in-memory subtree incomplete. The caller
+    /// must discard that snapshot rather than persist or publish it.
+    pub fn refresh_changes_cancelable(
+        &mut self,
+        changes: &[crate::watch::Change],
+        options: &ScanOptions,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.refresh_changes_inner(changes, options, &mut ChangeImpact::Unknown, cancel)
     }
 
     pub fn refresh_changes_with_impact(
@@ -1571,7 +1633,7 @@ impl Index {
     ) -> Result<ChangeImpact> {
         let errors_before = self.stats.errors;
         let mut impact = ChangeImpact::Parents(Vec::new());
-        self.refresh_changes_inner(changes, options, &mut impact)?;
+        self.refresh_changes_inner(changes, options, &mut impact, &AtomicBool::new(false))?;
         if self.stats.errors != errors_before {
             return Ok(ChangeImpact::Unknown);
         }
@@ -1582,13 +1644,144 @@ impl Index {
         Ok(impact)
     }
 
+    /// Capture only notified rows. Indirect subtree and hard-link updates
+    /// downgrade collection and retain the conservative parent-scope path.
+    pub fn refresh_changes_with_snapshots(
+        &mut self,
+        changes: &[crate::watch::Change],
+        options: &ScanOptions,
+    ) -> Result<(ChangeImpact, Option<RefreshSnapshots>)> {
+        self.refresh_changes_with_snapshots_cancelable(changes, options, &AtomicBool::new(false))
+    }
+
+    /// As with refresh_changes_cancelable, a cancelled result must not be saved.
+    pub fn refresh_changes_with_snapshots_cancelable(
+        &mut self,
+        changes: &[crate::watch::Change],
+        options: &ScanOptions,
+        cancel: &AtomicBool,
+    ) -> Result<(ChangeImpact, Option<RefreshSnapshots>)> {
+        check_cancel(cancel)?;
+        self.prepare_directory_lookup()?;
+        let before = self.direct_change_snapshot(changes)?;
+        let errors_before = self.stats.errors;
+        let mut impact = ChangeImpact::Direct(Vec::new());
+        self.refresh_changes_inner(changes, options, &mut impact, cancel)?;
+        if self.stats.errors != errors_before {
+            return Ok((ChangeImpact::Unknown, None));
+        }
+        let snapshots = if matches!(&impact, ChangeImpact::Direct(_)) {
+            match before {
+                Some((before, before_ids)) => {
+                    self.direct_change_snapshot(changes)?
+                        .map(|(after, after_ids)| RefreshSnapshots {
+                            before,
+                            after,
+                            before_ids,
+                            after_ids,
+                        })
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let impact = match impact {
+            ChangeImpact::Direct(mut parents) | ChangeImpact::Parents(mut parents) => {
+                parents.sort_unstable();
+                parents.dedup();
+                ChangeImpact::Parents(parents)
+            }
+            ChangeImpact::Unknown => ChangeImpact::Unknown,
+        };
+        Ok((impact, snapshots))
+    }
+
+    fn direct_change_snapshot(
+        &self,
+        changes: &[crate::watch::Change],
+    ) -> Result<Option<(Self, Vec<u32>)>> {
+        const ROW_LIMIT: usize = 4096;
+        const BYTE_LIMIT: usize = 1024 * 1024;
+        if changes.len() > ROW_LIMIT
+            || changes
+                .iter()
+                .any(|change| change.kind == crate::watch::ChangeKind::Rescan)
+        {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(changes.len());
+        for change in changes {
+            let path = PathBuf::from(absolute_display_path(&change.path)?);
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return Ok(None);
+            };
+            if let Some(id) = path
+                .parent()
+                .and_then(Path::to_str)
+                .and_then(|path| self.directory_id(path))
+                .and_then(|parent| self.find_entry(parent, name))
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        // from_parts applies this same order. Keep original IDs aligned with
+        // its compact rows so replacement IDs invalidate displayed results.
+        ids.sort_unstable_by(|&left, &right| {
+            self.entries[left]
+                .parent
+                .cmp(&self.entries[right].parent)
+                .then_with(|| self.name(left).as_bytes().cmp(self.name(right).as_bytes()))
+        });
+        let original_ids = ids.iter().map(|&id| id as u32).collect();
+        let mut parents: Vec<_> = ids.iter().map(|&id| self.entries[id].parent).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let directory_bytes: usize = parents
+            .iter()
+            .map(|&parent| self.directories[parent as usize].len())
+            .sum();
+        let name_bytes: usize = ids
+            .iter()
+            .map(|&id| self.entries[id].name_len as usize)
+            .sum();
+        if directory_bytes.saturating_add(name_bytes) > BYTE_LIMIT {
+            return Ok(None);
+        }
+        let directories = parents
+            .iter()
+            .map(|&parent| self.directories[parent as usize].to_owned())
+            .collect();
+        let mut names = String::with_capacity(name_bytes);
+        let mut entries = Vec::with_capacity(ids.len());
+        let mut stats = IndexStats::default();
+        for id in ids {
+            let mut entry = self.entries[id];
+            entry.parent = parents.binary_search(&entry.parent).unwrap() as u32;
+            entry.name_start = names.len() as u32;
+            names.push_str(self.name(id));
+            if entry.is_dir() {
+                stats.folders += 1;
+            } else {
+                stats.files += 1;
+            }
+            entries.push(entry);
+        }
+        Self::from_parts(entries, names, directories, stats)
+            .map(|index| Some((index, original_ids)))
+    }
+
     fn refresh_changes_inner(
         &mut self,
         changes: &[crate::watch::Change],
         options: &ScanOptions,
         impact: &mut ChangeImpact,
+        cancel: &AtomicBool,
     ) -> Result<()> {
         use crate::watch::ChangeKind;
+        check_cancel(cancel)?;
         let setup_started = refresh_trace_started();
         prepare_path_keys()?;
         self.prepare_directory_lookup()?;
@@ -1611,6 +1804,7 @@ impl Index {
         });
         let mut conservative = Vec::new();
         for change in changes {
+            check_cancel(cancel)?;
             if change.kind != ChangeKind::Modified {
                 if change.kind == ChangeKind::Rescan {
                     *impact = ChangeImpact::Unknown;
@@ -1716,7 +1910,7 @@ impl Index {
         if conservative.is_empty() {
             Ok(())
         } else {
-            self.refresh_paths_inner(&conservative, options, true, impact)
+            self.refresh_paths_inner(&conservative, options, true, impact, cancel)
         }
     }
 
@@ -1726,7 +1920,9 @@ impl Index {
         options: &ScanOptions,
         expand_hard_links: bool,
         impact: &mut ChangeImpact,
+        cancel: &AtomicBool,
     ) -> Result<()> {
+        check_cancel(cancel)?;
         let setup_started = refresh_trace_started();
         self.prepare_directory_lookup()?;
         let roots: Vec<String> = options
@@ -1761,6 +1957,7 @@ impl Index {
         let mut accepted: Vec<String> = Vec::new();
         let mut aliases = Vec::new();
         for (key, display) in candidates {
+            check_cancel(cancel)?;
             if !roots.iter().any(|root| within(&key, root))
                 || excluded.iter().any(|excluded| within(&key, excluded))
                 || accepted.iter().any(|ancestor| within(&key, ancestor))
@@ -1801,13 +1998,13 @@ impl Index {
                             subtree_scan_before =
                                 trace_started.map(|_| (self.entries.len(), self.directories.len()));
                             let mut stack = vec![self.add_directory(display_path(&path)?, impact)?];
-                            let no_cancel = AtomicBool::new(false);
                             while let Some(parent) = stack.pop() {
+                                check_cancel(cancel)?;
                                 self.scan_delta_directory(
                                     parent,
                                     &excluded,
                                     options.include_hidden,
-                                    &no_cancel,
+                                    cancel,
                                     &mut stack,
                                     impact,
                                 )?;
@@ -1927,13 +2124,13 @@ impl Index {
                             subtree_scan_before =
                                 trace_started.map(|_| (self.entries.len(), self.directories.len()));
                             let mut stack = vec![self.add_directory(display_path(&path)?, impact)?];
-                            let no_cancel = AtomicBool::new(false);
                             while let Some(parent) = stack.pop() {
+                                check_cancel(cancel)?;
                                 self.scan_delta_directory(
                                     parent,
                                     &excluded,
                                     options.include_hidden,
-                                    &no_cancel,
+                                    cancel,
                                     &mut stack,
                                     impact,
                                 )?;
@@ -1995,7 +2192,8 @@ impl Index {
                 })
             });
             if !aliases.is_empty() {
-                self.refresh_paths_inner(&aliases, options, false, impact)?;
+                impact.indirect();
+                self.refresh_paths_inner(&aliases, options, false, impact, cancel)?;
             }
         }
         Ok(())
@@ -2025,6 +2223,7 @@ impl Index {
         stack: &mut Vec<u32>,
         impact: &mut ChangeImpact,
     ) -> Result<()> {
+        impact.indirect();
         let first_new = self.entries.len();
         scan_directory(
             self,
@@ -3468,6 +3667,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_roots_are_skipped_but_not_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().to_path_buf();
+        let missing = dir.path().join("已拔出的盘");
+        assert_eq!(
+            present_roots(&[present.clone(), missing.clone()]),
+            vec![present.clone()]
+        );
+        // 全部缺失时原样交给建立索引流程报告错误。
+        assert_eq!(
+            present_roots(std::slice::from_ref(&missing)),
+            vec![missing.clone()]
+        );
+        let options = ScanOptions {
+            roots: present_roots(&[present, missing]),
+            ..Default::default()
+        };
+        assert!(build(&options, &AtomicBool::new(false), &|_| {}).is_ok());
+    }
+
+    #[test]
     fn illegal_ascii_filename_bytes_match_previous_character_rule() {
         let check = |name: &str| {
             let old_invalid = name.contains(['\0', '/', '\\']);
@@ -3785,6 +4005,176 @@ mod tests {
     }
     fn scan(options: &ScanOptions) -> Index {
         build(options, &AtomicBool::new(false), &|_| {}).unwrap()
+    }
+
+    #[test]
+    fn cancelled_root_refresh_preserves_the_last_complete_snapshot() {
+        use crate::watch::{Change, ChangeKind};
+        let fixture = Fixture::new();
+        let original = fixture.0.join("原有.txt");
+        fs::write(&original, b"old").unwrap();
+        let options = fixture.options();
+        let mut index = scan(&options);
+        let stored = Fixture::new();
+        let database = stored.0.join("index.db");
+        index.save(&database).unwrap();
+        let bytes = fs::read(&database).unwrap();
+        fs::remove_file(&original).unwrap();
+        fs::write(fixture.0.join("新建.txt"), b"new").unwrap();
+        let changes = [Change {
+            path: fixture.0.clone(),
+            kind: ChangeKind::Rescan,
+        }];
+        let cancel = AtomicBool::new(true);
+        let error = index
+            .refresh_changes_with_snapshots_cancelable(&changes, &options, &cancel)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("取消"));
+        assert_eq!(index.stats.files, 1);
+        assert!(index.entries.iter().enumerate().any(|(id, _)| {
+            index.name(id) == "原有.txt" && index.entries[id].attributes & ATTR_DELETED == 0
+        }));
+        assert_eq!(fs::read(&database).unwrap(), bytes);
+        let restored = Index::load(&database).unwrap();
+        assert_eq!(restored.stats.files, 1);
+
+        // Existing callers still complete conservative rescans unchanged.
+        index.refresh_changes(&changes, &options).unwrap();
+        assert!(index.entries.iter().enumerate().any(|(id, _)| {
+            index.name(id) == "新建.txt" && index.entries[id].attributes & ATTR_DELETED == 0
+        }));
+        assert!(!index.entries.iter().enumerate().any(|(id, _)| {
+            index.name(id) == "原有.txt" && index.entries[id].attributes & ATTR_DELETED == 0
+        }));
+    }
+
+    #[test]
+    fn refresh_snapshots_skip_unrelated_rows_and_keep_relevant_changes() {
+        use crate::query::{
+            ExeScope, SearchOptions, refresh_changes_affect_query, search_reference,
+        };
+        use crate::watch::{Change, ChangeKind};
+        let fixture = Fixture::new();
+        for id in 0..12 {
+            fs::write(fixture.0.join(format!("命中-{id:02}.txt")), b"old").unwrap();
+        }
+        let noise = fixture.0.join("后台.log");
+        fs::write(&noise, b"old").unwrap();
+        let options = fixture.options();
+        let query_options = SearchOptions::default();
+        let mut index = scan(&options);
+        let parent = index.entries[0].parent;
+        for id in 0..5000 {
+            index
+                .append_delta(&format!("unrelated-{id:04}.bin"), parent, 0, 3, 1)
+                .unwrap();
+        }
+        index.sort_for_incremental();
+        assert_eq!(
+            search_reference(&index, "命中", &query_options, usize::MAX)
+                .unwrap()
+                .total,
+            12
+        );
+        let relevant = |snapshots: &RefreshSnapshots| {
+            refresh_changes_affect_query(snapshots, "命中", &query_options, ExeScope::Any).unwrap()
+        };
+        for size in [7, 9, 11] {
+            fs::write(&noise, vec![b'x'; size]).unwrap();
+            let (_, snapshots) = index
+                .refresh_changes_with_snapshots(
+                    &[Change {
+                        path: noise.clone(),
+                        kind: ChangeKind::Modified,
+                    }],
+                    &options,
+                )
+                .unwrap();
+            let snapshots = snapshots.unwrap();
+            assert_eq!(snapshots.before.entries().len(), 1);
+            assert_eq!(snapshots.after.entries().len(), 1);
+            assert!(!relevant(&snapshots));
+        }
+        let matched = fixture.0.join("命中-00.txt");
+        fs::write(&matched, b"new size").unwrap();
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[Change {
+                    path: matched.clone(),
+                    kind: ChangeKind::Modified,
+                }],
+                &options,
+            )
+            .unwrap();
+        assert!(relevant(&snapshots.unwrap()));
+        let added = fixture.0.join("命中-new.txt");
+        fs::write(&added, b"added").unwrap();
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[Change {
+                    path: added.clone(),
+                    kind: ChangeKind::Namespace,
+                }],
+                &options,
+            )
+            .unwrap();
+        assert!(relevant(&snapshots.unwrap()));
+        let renamed = fixture.0.join("other.txt");
+        fs::rename(&added, &renamed).unwrap();
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[
+                    Change {
+                        path: added,
+                        kind: ChangeKind::Namespace,
+                    },
+                    Change {
+                        path: renamed,
+                        kind: ChangeKind::Namespace,
+                    },
+                ],
+                &options,
+            )
+            .unwrap();
+        assert!(relevant(&snapshots.unwrap()));
+        fs::remove_file(&matched).unwrap();
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[Change {
+                    path: matched,
+                    kind: ChangeKind::Namespace,
+                }],
+                &options,
+            )
+            .unwrap();
+        assert!(relevant(&snapshots.unwrap()));
+        let directory = fixture.0.join("new-directory");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("命中-inside.txt"), b"nested").unwrap();
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[Change {
+                    path: directory,
+                    kind: ChangeKind::Namespace,
+                }],
+                &options,
+            )
+            .unwrap();
+        assert!(
+            snapshots.is_none(),
+            "a subtree scan must retain conservative refresh"
+        );
+        let (_, snapshots) = index
+            .refresh_changes_with_snapshots(
+                &[Change {
+                    path: fixture.0.clone(),
+                    kind: ChangeKind::Rescan,
+                }],
+                &options,
+            )
+            .unwrap();
+        assert!(snapshots.is_none());
     }
 
     #[test]

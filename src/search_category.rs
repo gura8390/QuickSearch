@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
 };
-use wanwu_search::{engine::Index, query::ExeScope};
+use quick_search::{engine::Index, query::ExeScope};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

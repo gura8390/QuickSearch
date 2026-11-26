@@ -1546,25 +1546,9 @@ pub fn search_with_exe_scope(
     // Pool creation is deliberately inside the first request's timing. Nothing
     // is sorted or warmed during database loading or the ready handshake.
     let started = Instant::now();
-    let mut expression = parse_expression(index, text, options)?;
+    let expression = parse_expression(index, text, options)?;
     let mut options = options.clone();
-    if !matches!(scope, ExeScope::Any) {
-        options.files_only = true;
-        let exe = Expr::Term(Term::AsciiExtension {
-            suffix: ".exe".into(),
-            sensitive: false,
-        });
-        let filter = if matches!(scope, ExeScope::Only) {
-            exe
-        } else {
-            Expr::Not(Box::new(exe))
-        };
-        expression = if matches!(expression, Expr::All) {
-            filter
-        } else {
-            Expr::And(vec![filter, expression])
-        };
-    }
+    let expression = with_exe_scope(expression, &mut options, scope);
     let parent = required_parent(&expression);
     let refresh_scope = if has_modified_predicate(&expression) {
         SearchRefreshScope::Dynamic
@@ -1581,6 +1565,100 @@ pub fn search_with_exe_scope(
     }
     let result = search_general(index, expression, &options, limit, started)?;
     Ok((result, refresh_scope))
+}
+
+fn with_exe_scope(expression: Expr, options: &mut SearchOptions, scope: ExeScope) -> Expr {
+    if matches!(scope, ExeScope::Any) {
+        return expression;
+    }
+    options.files_only = true;
+    let exe = Expr::Term(Term::AsciiExtension {
+        suffix: ".exe".into(),
+        sensitive: false,
+    });
+    let filter = if matches!(scope, ExeScope::Only) {
+        exe
+    } else {
+        Expr::Not(Box::new(exe))
+    };
+    if matches!(expression, Expr::All) {
+        filter
+    } else {
+        Expr::And(vec![filter, expression])
+    }
+}
+
+/// Compare complete matching row values in bounded pre/post notification views.
+/// This reuses the ordinary parser and matcher without scanning the main index
+/// or building result-sort caches.
+pub fn refresh_changes_affect_query(
+    snapshots: &crate::engine::RefreshSnapshots,
+    text: &str,
+    options: &SearchOptions,
+    scope: ExeScope,
+) -> Result<bool> {
+    anyhow::ensure!(
+        snapshots.before.entries.len() == snapshots.before_ids.len()
+            && snapshots.after.entries.len() == snapshots.after_ids.len(),
+        "文件变化候选身份不完整"
+    );
+    let expression = parse_expression(&snapshots.before, text, options)?;
+    let mut options = options.clone();
+    let expression = with_exe_scope(expression, &mut options, scope);
+    if has_modified_predicate(&expression) {
+        return Ok(true);
+    }
+    let before = refresh_matching_rows(
+        &snapshots.before,
+        &snapshots.before_ids,
+        &expression,
+        &options,
+    );
+    let after = refresh_matching_rows(
+        &snapshots.after,
+        &snapshots.after_ids,
+        &expression,
+        &options,
+    );
+    Ok(before != after)
+}
+
+fn refresh_matching_rows<'a>(
+    index: &'a Index,
+    original_ids: &[u32],
+    expression: &Expr,
+    options: &SearchOptions,
+) -> Vec<(u32, &'a str, &'a str, u32, u64, u64)> {
+    let mut rows = Vec::new();
+    let mut full_path = String::new();
+    let mut phonetic = PhoneticScratch::default();
+    for (id, entry) in index.entries.iter().enumerate() {
+        if entry.attributes & DELETED != 0
+            || (options.files_only && entry.attributes & DIRECTORY != 0)
+            || (options.folders_only && entry.attributes & DIRECTORY == 0)
+        {
+            continue;
+        }
+        let mut candidate = Candidate {
+            index,
+            names: &index.names,
+            id,
+            full_path: &mut full_path,
+            has_path: false,
+        };
+        if candidate.matches(expression, &mut phonetic) {
+            rows.push((
+                original_ids[id],
+                index.parent_path(id),
+                index.name(id),
+                entry.attributes,
+                entry.size,
+                entry.modified,
+            ));
+        }
+    }
+    rows.sort_unstable();
+    rows
 }
 
 fn search_exact_parent(
@@ -2417,6 +2495,129 @@ fn shared_complete_name_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_snapshot_matching_preserves_unicode_phonetic_regex_and_filters() {
+        let snapshot = |name: &str, attributes, size| {
+            let mut index = Index::empty();
+            index.directories =
+                crate::directory_pool::DirectoryPool::from_strings(vec![r"C:\中文目录".into()])
+                    .unwrap();
+            index.names = name.into();
+            index.entries.push(crate::engine::Entry {
+                name_start: 0,
+                name_len: name.len() as u32,
+                parent: 0,
+                attributes,
+                size,
+                modified: 1,
+            });
+            index
+        };
+        let affects =
+            |before: &Index, after: &Index, text: &str, options: &SearchOptions, scope| {
+                let copy = |index: &Index| {
+                    Index::from_parts(
+                        index.entries.clone(),
+                        index.names.clone(),
+                        vec![r"C:\中文目录".into()],
+                        crate::engine::IndexStats {
+                            files: u64::from(!index.entries[0].is_dir()),
+                            folders: u64::from(index.entries[0].is_dir()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                refresh_changes_affect_query(
+                    &crate::engine::RefreshSnapshots {
+                        before: copy(before),
+                        after: copy(after),
+                        before_ids: vec![11],
+                        after_ids: vec![11],
+                    },
+                    text,
+                    options,
+                    scope,
+                )
+            };
+        let before = snapshot("陈目标.txt", 0, 2);
+        let after = snapshot("陈目标.txt", 0, 8);
+        let options = SearchOptions {
+            phonetic: true,
+            ..Default::default()
+        };
+        for (text, wanted) in [
+            ("目标", true),
+            ("other", false),
+            ("if", true),
+            ("<目标|other> ext:txt", true),
+            ("!ext:txt 目标", false),
+            ("目标 size:>4", true),
+            ("parent:C:\\中文目录 目标", true),
+        ] {
+            assert_eq!(
+                affects(&before, &after, text, &options, ExeScope::Any).unwrap(),
+                wanted,
+                "{text}"
+            );
+        }
+        assert!(
+            !affects(
+                &before,
+                &after,
+                "if",
+                &SearchOptions::default(),
+                ExeScope::Any
+            )
+            .unwrap()
+        );
+        let regex = SearchOptions {
+            regex: true,
+            ..options.clone()
+        };
+        assert!(affects(&before, &after, "^陈.*txt$", &regex, ExeScope::Any).unwrap());
+        assert!(!affects(&before, &after, "^other", &regex, ExeScope::Any).unwrap());
+        assert!(!affects(&before, &after, "目标", &options, ExeScope::Only).unwrap());
+        assert!(affects(&before, &after, "目标", &options, ExeScope::Exclude).unwrap());
+        let folder = snapshot("陈目标.txt", DIRECTORY, 8);
+        assert!(
+            affects(
+                &before,
+                &folder,
+                "目标",
+                &SearchOptions {
+                    folders_only: true,
+                    ..options.clone()
+                },
+                ExeScope::Any
+            )
+            .unwrap()
+        );
+        assert!(
+            affects(
+                &before,
+                &folder,
+                "目标",
+                &SearchOptions {
+                    files_only: true,
+                    ..options.clone()
+                },
+                ExeScope::Any
+            )
+            .unwrap()
+        );
+        assert!(affects(&before, &before, "dm:today", &options, ExeScope::Any).unwrap());
+        let replacement = crate::engine::RefreshSnapshots {
+            before: snapshot("陈目标.txt", 0, 2),
+            after: snapshot("陈目标.txt", 0, 2),
+            before_ids: vec![11],
+            after_ids: vec![29],
+        };
+        assert!(
+            refresh_changes_affect_query(&replacement, "目标", &options, ExeScope::Any).unwrap()
+        );
+    }
 
     #[test]
     fn exe_category_intersects_or_regex_and_file_type() {

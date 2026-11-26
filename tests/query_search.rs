@@ -1,5 +1,5 @@
-use wanwu_search::engine::{Entry, Index, IndexStats};
-use wanwu_search::query::{SearchOptions, SortOrder, search};
+use quick_search::engine::{Entry, Index, IndexStats};
+use quick_search::query::{SearchOptions, SortOrder, search};
 
 fn fixture() -> Index {
     let directories = vec![

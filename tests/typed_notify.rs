@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
     time::{Duration, Instant, UNIX_EPOCH},
 };
-use wanwu_search::{
+use quick_search::{
     engine::{self, ATTR_DELETED, Index, ScanOptions},
     watch::{self, Change, ChangeKind},
 };

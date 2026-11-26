@@ -556,6 +556,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn idle_native_watchers_finish_shutdown_without_new_file_events() {
+        let fixture = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = (0..5)
+            .map(|id| {
+                let path = fixture.path().join(format!("root-{id}"));
+                std::fs::create_dir(&path).unwrap();
+                path
+            })
+            .collect();
+        let watcher = start_typed(&roots, |_| {}).unwrap();
+        let (done, finished) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            drop(watcher);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("空闲目录订阅没有响应退出事件");
+        worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn full_queue_retains_terminal_error_without_blocking_worker() {
         let root = PathBuf::from("D:\\fixture");
         let (sender, receiver) = mpsc::sync_channel(1);

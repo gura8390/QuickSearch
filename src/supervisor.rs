@@ -9,10 +9,15 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
-    sync::{OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use wanwu_search::{
+use quick_search::{
     config::AppConfig,
     engine::ScanOptions,
     resume::{Endpoint, HostFeed},
@@ -24,7 +29,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
-pub use wanwu_search::config::PRODUCT_NAME as PRODUCT;
+pub use quick_search::config::PRODUCT_NAME as PRODUCT;
 pub const WORKER_CONTROL: u32 = WM_APP + 21;
 pub const REGISTER: u32 = WM_APP + 63;
 pub const WORKER_STATE: u32 = WM_APP + 64;
@@ -35,6 +40,7 @@ const TRAY: u32 = WM_APP + 68;
 const HOST_DESTROY: u32 = WM_APP + 69;
 const WORKER_OPERATION: u32 = WM_APP + 70;
 const RECOVERY_NOTICE: u32 = WM_APP + 71;
+const ACTIVATION_RETRY: u32 = WM_APP + 72;
 const TICK: usize = 31;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const WAKE: usize = 3002;
@@ -67,6 +73,19 @@ impl WorkerOperation {
 
 thread_local! {
     static OPERATION: Cell<WorkerOperation> = const { Cell::new(WorkerOperation::WindowMessages) };
+    static ACTIVATION_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe fn defer_activation(hwnd: HWND) {
+    ACTIVATION_PENDING.with(|pending| {
+        if !pending.replace(true) && unsafe { PostMessageW(hwnd, ACTIVATION_RETRY, 0, 0) } == 0 {
+            pending.set(false);
+        }
+    });
+}
+
+fn activation_can_wake(phase: &str, has_worker: bool, hibernating: bool) -> bool {
+    (phase == "asleep-visible" && !has_worker) || hibernating
 }
 
 pub struct OperationGuard(WorkerOperation);
@@ -91,6 +110,23 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+pub(crate) fn exit_trace(dir: &Path, phase: &str) {
+    if !std::env::args().any(|arg| arg == "--verify-presentation") {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("exit-trace.jsonl"))
+    {
+        let _ = writeln!(
+            log,
+            "{}",
+            serde_json::json!({"schema":"quicksearch.exit-trace.v1","pid":std::process::id(),"phase":phase,"unix_ms":now_ms()})
+        );
+    }
+}
 pub fn created_filetime(handle: HANDLE) -> Result<u64> {
     unsafe {
         let (mut c, mut e, mut k, mut u) = (zeroed(), zeroed(), zeroed(), zeroed());
@@ -110,6 +146,71 @@ pub fn worker_endpoint() -> Option<&'static Endpoint> {
                 .and_then(|p| serde_json::from_str(&p[1]).ok())
         })
         .as_ref()
+}
+
+fn exit_event_name(endpoint: &Endpoint) -> String {
+    let token: String = endpoint
+        .nonce
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
+    format!("Local\\QuickSearchPreviewExit-{}-{token}", endpoint.host_pid)
+}
+
+/// A worker can already have destroyed its GUI while draining a change batch.
+/// Keep the host's Exit request reachable until that cleanup has finished.
+pub struct WorkerExitSignal {
+    requested: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    _event: Handle,
+}
+impl WorkerExitSignal {
+    pub fn start(endpoint: &Endpoint) -> Result<Self> {
+        let name = wide(&exit_event_name(endpoint));
+        let event = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error()).context("无法连接极搜退出通知");
+        }
+        let event = Handle(event);
+        let requested = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requested = requested.clone();
+        let thread_stop = stop.clone();
+        let raw = event.0 as isize;
+        let worker = thread::Builder::new()
+            .name("退出通知".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match unsafe { WaitForSingleObject(raw as HANDLE, 100) } {
+                        WAIT_TIMEOUT => {}
+                        _ => {
+                            thread_requested.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            })?;
+        // The waiting thread only borrows this handle. Keep it owned by the
+        // monitor until Drop has joined the thread.
+        Ok(Self {
+            requested,
+            stop,
+            worker: Some(worker),
+            _event: event,
+        })
+    }
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.requested.clone()
+    }
+}
+impl Drop for WorkerExitSignal {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 pub fn validate_worker_owner(_dir: &Path) -> Result<()> {
     let ep = worker_endpoint().context("极搜搜索进程缺少唤醒进程身份，不能独立启动内部入口")?;
@@ -200,7 +301,7 @@ fn scan_options(cfg: &AppConfig, dir: &Path) -> ScanOptions {
     let mut excluded = cfg.excluded.clone();
     excluded.push(dir.to_owned());
     ScanOptions {
-        roots: cfg.roots.clone(),
+        roots: quick_search::engine::present_roots(&cfg.roots),
         excluded,
         include_hidden: cfg.include_hidden,
     }
@@ -264,6 +365,7 @@ struct Host {
     dir: PathBuf,
     config: AppConfig,
     feed: HostFeed,
+    exit_event: Handle,
     worker: Option<Worker>,
     job: Handle,
     tray: NOTIFYICONDATAW,
@@ -316,7 +418,7 @@ impl Host {
         let ep = self.feed.endpoint(self.hwnd as isize);
         let asleep = self.worker.is_none()
             && matches!(self.phase.as_str(), "asleep-visible" | "asleep-tray");
-        let value = serde_json::json!({"schema":"wanwu.preview-runtime.v1","host":{"pid":std::process::id(),"created_filetime":ep.host_created,"hwnd":self.hwnd as usize},"worker":self.worker.as_ref().map(|w|serde_json::json!({"pid":w.child.id(),"created_filetime":w.created,"hwnd":w.hwnd as usize,"ready":w.ready,"indexing":w.indexing})),"phase":self.phase,"generation":self.generation,"nonce":ep.nonce,"background_release_seconds":self.config.background_release_seconds,"tray_release_seconds":self.config.tray_release_seconds,"sleep_ready":asleep,"last_error":self.last_error,"reason":self.reason,"feed":self.feed.status()});
+        let value = serde_json::json!({"schema":"quicksearch.preview-runtime.v1","host":{"pid":std::process::id(),"created_filetime":ep.host_created,"hwnd":self.hwnd as usize},"worker":self.worker.as_ref().map(|w|serde_json::json!({"pid":w.child.id(),"created_filetime":w.created,"hwnd":w.hwnd as usize,"ready":w.ready,"indexing":w.indexing})),"phase":self.phase,"generation":self.generation,"nonce":ep.nonce,"background_release_seconds":self.config.background_release_seconds,"tray_release_seconds":self.config.tray_release_seconds,"sleep_ready":asleep,"last_error":self.last_error,"reason":self.reason,"feed":self.feed.status()});
         // Normal file traffic must not turn the sleeping wake process into a
         // 4-Hz synchronous disk writer. Queue counters are diagnostic samples
         // attached to lifecycle/health transitions, not a live disk dashboard.
@@ -363,8 +465,15 @@ impl Host {
             }
             if !w.hwnd.is_null() {
                 unsafe {
-                    PostMessageW(w.hwnd, WORKER_CONTROL, if settings { 2 } else { 1 }, 0);
+                    AllowSetForegroundWindow(w.child.id());
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    if PostMessageW(w.hwnd, WORKER_CONTROL, if settings { 2 } else { 1 }, 0) == 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("无法将显示请求发送到极搜搜索窗口");
+                    }
                 }
+                self.pending_show = false;
+                self.pending_settings = false;
             }
             return Ok(());
         }
@@ -386,6 +495,9 @@ impl Host {
         }
         cmd.arg("--error-file")
             .arg(self.dir.join("preview-worker-error.txt"));
+        // Retire the sleep window before the child can show its search window.
+        // wake() restores this window if launching fails.
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         let mut child = cmd.spawn().context("无法启动极搜搜索进程")?;
         let h = unsafe {
             OpenProcess(
@@ -434,6 +546,7 @@ impl Host {
         });
         unsafe {
             self.status("正在唤醒搜索引擎并校验文件变化…");
+            ShowWindow(self.hwnd, SW_HIDE);
         }
         self.set_phase("waking", "用户请求搜索或设置");
         Ok(())
@@ -453,9 +566,19 @@ impl Host {
         }
     }
     unsafe fn request_exit(&mut self) {
+        exit_trace(&self.dir, "host_exit_requested");
         self.exiting = true;
         self.recovery_check = None;
         self.exit_requested.get_or_insert_with(Instant::now);
+        if let Err(error) = self.feed.begin_exit() {
+            self.last_error = Some(format!("无法撤销未完成的休眠恢复凭据：{error:#}"));
+        }
+        if unsafe { SetEvent(self.exit_event.0) } == 0 {
+            self.last_error = Some(format!(
+                "无法发送搜索进程退出通知：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
         self.set_phase("exiting", "用户退出应用");
         if let Some(w) = &self.worker {
             if !w.hwnd.is_null() {
@@ -578,7 +701,7 @@ impl Host {
         };
         let path = self.dir.join("ui-recovery.json");
         let record = serde_json::json!({
-            "schema": "wanwu.ui-recovery.v1", "timestamp_unix_ms": now_ms(),
+            "schema": "quicksearch.ui-recovery.v1", "timestamp_unix_ms": now_ms(),
             "host_pid": std::process::id(), "worker_pid": check.pid, "worker_created_filetime": worker_created,
             "hwnd": check.hwnd as usize, "gui_thread_id": gui_thread, "phase_before": check.phase,
             "worker_operation": operation, "timeouts": timeouts, "last_win32_error": result.error,
@@ -927,7 +1050,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             .to_lowercase()
             .hash(&mut hash);
         let identity = hash.finish();
-        let class = format!("WanWuSearch.Preview.Host.{identity:016x}");
+        let class = format!("QuickSearch.Preview.Host.{identity:016x}");
         let args: Vec<_> = std::env::args().collect();
         let intent = if args.iter().any(|a| a == "--quit") {
             3
@@ -938,21 +1061,28 @@ pub fn run(dir: PathBuf) -> Result<()> {
         } else {
             1
         };
-        let mutex = CreateMutexW(
-            null(),
-            0,
-            wide(&format!("Local\\WanWuSearch.Preview.Host.{identity:016x}")).as_ptr(),
-        );
+        let mutex_name = wide(&format!("Local\\QuickSearch.Preview.Host.{identity:016x}"));
+        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        let mutex_error = GetLastError();
         if mutex.is_null() {
-            bail!("无法创建极搜实例锁");
+            bail!("无法创建极搜实例锁：{mutex_error}");
         }
-        let already = GetLastError() == ERROR_ALREADY_EXISTS;
+        let already = mutex_error == ERROR_ALREADY_EXISTS;
         let _mutex = Handle(mutex);
         if already {
             for _ in 0..100 {
                 let existing = FindWindowW(wide(&class).as_ptr(), null());
                 if !existing.is_null() {
-                    PostMessageW(existing, HOST_CONTROL, intent, 0);
+                    if matches!(intent, 1 | 2) {
+                        let mut host_pid = 0;
+                        if GetWindowThreadProcessId(existing, &mut host_pid) != 0 {
+                            AllowSetForegroundWindow(host_pid);
+                        }
+                    }
+                    if PostMessageW(existing, HOST_CONTROL, intent, 0) == 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("无法将启动请求发送到已运行的极搜");
+                    }
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -964,15 +1094,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
         // The normal edition uses this same profile lease. Explicitly sharing
         // a data directory must not allow two writers in different editions.
-        let profile_mutex = CreateMutexW(
-            null(),
-            0,
-            wide(&format!("Local\\WanWuSearch.{identity:016x}")).as_ptr(),
-        );
+        let profile_mutex_name = wide(&format!("Local\\QuickSearch.{identity:016x}"));
+        let profile_mutex = CreateMutexW(null(), 0, profile_mutex_name.as_ptr());
+        let profile_mutex_error = GetLastError();
         if profile_mutex.is_null() {
-            bail!("无法锁定极搜配置目录");
+            bail!("无法锁定极搜配置目录：{profile_mutex_error}");
         }
-        let profile_in_use = GetLastError() == ERROR_ALREADY_EXISTS;
+        let profile_in_use = profile_mutex_error == ERROR_ALREADY_EXISTS;
         let _profile_mutex = Handle(profile_mutex);
         if profile_in_use {
             bail!("此配置目录正由另一实例使用，请为极搜使用独立目录");
@@ -984,6 +1112,17 @@ pub fn run(dir: PathBuf) -> Result<()> {
             bail!("后台与托盘释放等待时间必须在 1 至 3600 秒之间");
         }
         let feed = HostFeed::start(&scan_options(&config, &dir), config.watch_changes, &dir)?;
+        let exit_name = wide(&exit_event_name(&feed.endpoint(0)));
+        let exit_event = CreateEventW(null(), 1, 0, exit_name.as_ptr());
+        let exit_event_error = GetLastError();
+        if exit_event.is_null() {
+            return Err(std::io::Error::from_raw_os_error(exit_event_error as i32))
+                .context("无法创建极搜退出通知");
+        }
+        let exit_event = Handle(exit_event);
+        if exit_event_error == ERROR_ALREADY_EXISTS {
+            bail!("极搜退出通知标识已被占用");
+        }
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
             bail!("无法创建极搜进程清理边界");
@@ -1039,6 +1178,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             dir,
             config,
             feed,
+            exit_event,
             worker: None,
             job,
             tray: zeroed(),
@@ -1121,9 +1261,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
             DestroyWindow(hwnd);
         }
         let host = Box::from_raw(raw).into_inner();
+        let exit_dir = host.dir.clone();
         DeleteObject(host.font);
         DeleteObject(host.brush);
+        exit_trace(&exit_dir, "host_drop_begin");
         drop(host);
+        exit_trace(&exit_dir, "host_drop_end");
         if let Some(e) = failure {
             return Err(e);
         }
@@ -1142,6 +1285,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<Host>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, message, w, l);
+        }
+        // ShowWindow/activation can synchronously reenter while Host is
+        // borrowed. Defer the intent until the sleep transition is published.
+        if (message == WM_ACTIVATEAPP && w != 0) || message == WM_SETFOCUS {
+            defer_activation(hwnd);
         }
         let Ok(mut host) = (*ptr).try_borrow_mut() else {
             return DefWindowProcW(hwnd, message, w, l);
@@ -1230,17 +1378,20 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 host.suppress_activation_wake = hit != HTCLIENT;
                 MA_ACTIVATE as isize
             }
-            WM_ACTIVATEAPP if w != 0 => {
+            ACTIVATION_RETRY => {
+                ACTIVATION_PENDING.with(|pending| pending.set(false));
                 if !host.suppress_activation_wake
-                    && host.phase == "asleep-visible"
+                    && !host.menu_active
                     && IsWindowVisible(hwnd) != 0
-                    && host.worker.is_none()
+                    && GetForegroundWindow() == hwnd
                     && !host.exiting
+                    && activation_can_wake(&host.phase, host.worker.is_some(), host.hibernating)
                 {
                     host.wake(false)
                 }
                 0
             }
+            WM_ACTIVATEAPP if w != 0 => 0,
             WM_ACTIVATEAPP => {
                 host.suppress_activation_wake = false;
                 0
@@ -1251,6 +1402,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 0
             }
             WM_TIMER if w == TICK => {
+                // A nested message loop can consume the posted activation
+                // while Host is borrowed. Retry that intent on the next tick.
+                if ACTIVATION_PENDING.with(|pending| pending.replace(false)) {
+                    defer_activation(hwnd);
+                }
                 host.tick();
                 0
             }
@@ -1278,12 +1434,22 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     if exiting {
                         PostMessageW(worker.hwnd, WORKER_CONTROL, 3, 0);
                     } else if pending_show {
-                        PostMessageW(
+                        AllowSetForegroundWindow(worker.child.id());
+                        if PostMessageW(
                             worker.hwnd,
                             WORKER_CONTROL,
                             if pending_settings { 2 } else { 1 },
                             0,
-                        );
+                        ) == 0
+                        {
+                            let error = std::io::Error::last_os_error();
+                            let message = format!("无法显示极搜搜索窗口：{error}，请重试打开。");
+                            host.last_error = Some(message.clone());
+                            host.status(&message);
+                            ShowWindow(hwnd, SW_SHOWNORMAL);
+                            host.set_phase("error", "搜索窗口显示请求发送失败");
+                            return 0;
+                        }
                         host.pending_show = false;
                         host.pending_settings = false;
                     }
@@ -1351,7 +1517,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 }
                 0
             }
-            wanwu_search::resume::RPC_MESSAGE => host.feed.on_request(),
+            quick_search::resume::RPC_MESSAGE => host.feed.on_request(),
             TRAY => {
                 match l as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
@@ -1400,6 +1566,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 1
             }
             WM_DESTROY => {
+                exit_trace(&host.dir, "host_window_destroyed");
                 KillTimer(hwnd, TICK);
                 if host.tray_ok {
                     Shell_NotifyIconW(NIM_DELETE, &host.tray);
@@ -1418,5 +1585,66 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 DefWindowProcW(hwnd, message, w, l)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn isolated_exit_event() -> (Endpoint, Handle) {
+        let endpoint = Endpoint {
+            hwnd: 0,
+            host_pid: std::process::id(),
+            host_created: 0,
+            nonce: format!(
+                "{:x}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+            scope_key: String::new(),
+            profile: PathBuf::new(),
+            event_name: String::new(),
+        };
+        let name = wide(&exit_event_name(&endpoint));
+        let event = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+        assert!(!event.is_null());
+        (endpoint, Handle(event))
+    }
+
+    #[test]
+    fn exit_signal_reaches_cleanup_without_a_search_window() {
+        let (endpoint, event) = isolated_exit_event();
+        let listener = WorkerExitSignal::start(&endpoint).unwrap();
+        let requested = listener.flag();
+        assert!(!requested.load(Ordering::Acquire));
+        assert_ne!(unsafe { SetEvent(event.0) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !requested.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(requested.load(Ordering::Acquire));
+        drop(listener);
+    }
+
+    #[test]
+    fn stopping_exit_listener_does_not_cancel_a_normal_hibernation() {
+        let (endpoint, _event) = isolated_exit_event();
+        let listener = WorkerExitSignal::start(&endpoint).unwrap();
+        let requested = listener.flag();
+        drop(listener);
+        assert!(!requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn deferred_activation_only_uses_existing_sleep_wake_states() {
+        assert!(activation_can_wake("asleep-visible", false, false));
+        assert!(activation_can_wake("hibernating", true, true));
+        assert!(!activation_can_wake("asleep-tray", false, false));
+        assert!(!activation_can_wake("waking", true, false));
+        assert!(!activation_can_wake("foreground", true, false));
+        assert!(!activation_can_wake("asleep-visible", true, false));
     }
 }

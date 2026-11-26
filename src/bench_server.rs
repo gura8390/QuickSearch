@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
 };
-use wanwu_search::{
+use quick_search::{
     engine::Index,
     query::{self, SearchOptions},
 };

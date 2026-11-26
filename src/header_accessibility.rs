@@ -55,10 +55,10 @@ use windows::{
 };
 
 const SUBCLASS_ID: usize = 0x5748_4143;
-const INSTANCE: PCWSTR = w!("WanWuSearch.HeaderAccessibility.Instance");
-const CREATOR_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CreatorThread");
-const CALLBACK_THREAD: PCWSTR = w!("WanWuSearch.HeaderAccessibility.CallbackThread");
-const SORT_COLUMN: PCWSTR = w!("WanWuSearch.HeaderAccessibility.SortColumn");
+const INSTANCE: PCWSTR = w!("QuickSearch.HeaderAccessibility.Instance");
+const CREATOR_THREAD: PCWSTR = w!("QuickSearch.HeaderAccessibility.CreatorThread");
+const CALLBACK_THREAD: PCWSTR = w!("QuickSearch.HeaderAccessibility.CallbackThread");
+const SORT_COLUMN: PCWSTR = w!("QuickSearch.HeaderAccessibility.SortColumn");
 const PRIORITY_SORT: usize = 5;
 const PRIORITY_DESCRIPTION: &str = "当前先按优先级分组，同组按自然名称排序";
 const COLUMN_NAMES: [&str; 4] = ["名称", "所在目录", "大小", "修改时间"];

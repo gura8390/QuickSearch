@@ -1,7 +1,7 @@
 //! Pronunciation search preserves existing syntax, ordering, and count limits.
 use std::{cmp::Ordering, collections::BTreeSet, path::PathBuf};
-use wanwu_search::engine::{Entry, Index, IndexStats};
-use wanwu_search::query::{SearchOptions, SearchResult, SortOrder, search};
+use quick_search::engine::{Entry, Index, IndexStats};
+use quick_search::query::{SearchOptions, SearchResult, SortOrder, search};
 
 const PARENTS: [&str; 2] = [r"C:\plain", r"C:\陈\项目"];
 const ROWS: [(&str, u32, u32); 14] = [

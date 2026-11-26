@@ -1,6 +1,6 @@
 [package]
-name = "wanwu-search"
-version = "1.14.0"
+name = "quick-search"
+version = "1.14.0-p1"
 edition = "2024"
 rust-version = "1.95"
 description = "极搜：独立 Rust 文件索引与搜索"
@@ -8,11 +8,11 @@ license = "MIT"
 build = "build.rs"
 
 [lib]
-name = "wanwu_search"
+name = "quick_search"
 path = "src/lib.rs"
 
 [[bin]]
-name = "WanWuSearch"
+name = "QuickSearch"
 path = "src/main.rs"
 
 [dependencies]
@@ -26,7 +26,7 @@ memchr = "2"
 pinyin = { version = "=0.11.0", default-features = false, features = ["plain", "heteronym"] }
 rayon = "1.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.61.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Time", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi"] }
 

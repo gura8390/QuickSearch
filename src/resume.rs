@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -51,7 +51,7 @@ pub fn discard_wake_name_order(data_dir: &Path) {
 
 fn event_name(pid: u32, nonce: &str) -> String {
     let token: String = nonce.chars().filter(char::is_ascii_hexdigit).collect();
-    format!("Local\\WanWuPreviewWake-{pid}-{token}")
+    format!("Local\\QuickSearchPreviewWake-{pid}-{token}")
 }
 struct OwnedHandle(isize);
 impl Drop for OwnedHandle {
@@ -372,10 +372,12 @@ struct State {
     acknowledged: u64,
     delivered: u64,
     pending: HashMap<PathBuf, PendingChange>,
+    pending_rescans: HashSet<PathBuf>,
     pending_bytes: usize,
     errors: Vec<(u64, WatchError)>,
     batches: u64,
     overflows: u64,
+    exiting: bool,
     worker: Option<ProcessIdentity>,
     receipt: Option<SnapshotReceipt>,
     hint: Option<ResumeHint>,
@@ -410,10 +412,12 @@ impl State {
             acknowledged: 0,
             delivered: 0,
             pending: HashMap::new(),
+            pending_rescans: HashSet::new(),
             pending_bytes: 0,
             errors: Vec::new(),
             batches: 0,
             overflows: 0,
+            exiting: false,
             worker: None,
             receipt: None,
             hint: None,
@@ -449,6 +453,32 @@ impl State {
             }
         }
         for change in batch.changes {
+            // While no worker has polled a pending subtree rescan, that scan
+            // already covers every later change below it. Keep one marker
+            // instead of filling the sleeping host with paths and overflowing
+            // into the same whole-root scan again. A delivered marker must
+            // never absorb later changes: its scan may already have passed
+            // the changed entry before the worker acknowledges that batch.
+            let covered = self
+                .pending_rescans
+                .iter()
+                .find(|path| {
+                    self.pending
+                        .get(*path)
+                        .is_some_and(|pending| pending.seq > self.delivered)
+                        && change.path.starts_with(path)
+                })
+                .cloned();
+            if let Some(path) = covered {
+                self.pending
+                    .get_mut(&path)
+                    .expect("重扫标记必须仍在待处理队列")
+                    .seq = self.latest;
+                continue;
+            }
+            if change.kind == ChangeKind::Rescan {
+                self.pending_rescans.insert(change.path.clone());
+            }
             if let Some(old) = self.pending.get_mut(&change.path) {
                 old.kind = old.kind.max(change.kind);
                 old.seq = self.latest;
@@ -466,8 +496,10 @@ impl State {
                 self.overflows = self.overflows.saturating_add(1);
                 self.invalidate("后台变更缓冲已满，需完整校准后才能快速恢复");
                 self.pending.clear();
+                self.pending_rescans.clear();
                 self.pending_bytes = 0;
                 for root in &self.roots {
+                    self.pending_rescans.insert(root.clone());
                     self.pending_bytes += charge(root);
                     self.pending.insert(
                         root.clone(),
@@ -530,6 +562,8 @@ impl State {
             "恢复确认序号越界"
         );
         self.pending.retain(|_, c| c.seq > seq);
+        self.pending_rescans
+            .retain(|path| self.pending.contains_key(path));
         self.errors.retain(|(s, _)| *s > seq);
         self.pending_bytes = self.pending.keys().map(|p| charge(p)).sum();
         self.acknowledged = seq;
@@ -575,6 +609,17 @@ impl State {
                 })
                 .collect(),
         }
+    }
+    fn monitor_ready(&self) -> bool {
+        // Overflow invalidates an old snapshot, not the live native watches.
+        // A separate USN replay proves and repairs the missing history; a
+        // lifetime diagnostic counter cannot permanently forbid that replay.
+        self.enabled
+            && self.healthy
+            && self
+                .roots
+                .iter()
+                .all(|root| self.watched.get(root) == Some(&true))
     }
 }
 
@@ -767,6 +812,15 @@ impl HostFeed {
             .unwrap_or_else(|error| error.into_inner())
             .invalidate(reason);
     }
+    pub fn begin_exit(&mut self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("后台恢复锁不可用"))?;
+        state.exiting = true;
+        state.invalidate("应用正在退出，未完成的休眠快照不可快速恢复");
+        Ok(())
+    }
     /// Root's supervisor WindowProc calls this only for RPC_MESSAGE. The
     /// message carries no sender-owned pointer; all paths are fixed below.
     pub fn on_request(&mut self) -> isize {
@@ -844,15 +898,7 @@ impl HostFeed {
                         .state
                         .lock()
                         .map_err(|_| anyhow::anyhow!("后台恢复锁不可用"))?;
-                    response.monitor_ready = Some(
-                        state.enabled
-                            && state.healthy
-                            && state.overflows == 0
-                            && state
-                                .roots
-                                .iter()
-                                .all(|root| state.watched.get(root) == Some(&true)),
-                    );
+                    response.monitor_ready = Some(state.monitor_ready());
                 }
                 Operation::Poll => {
                     response.batch = Some(
@@ -885,6 +931,7 @@ impl HostFeed {
                         .state
                         .lock()
                         .map_err(|_| anyhow::anyhow!("后台恢复锁不可用"))?;
+                    ensure!(!s.exiting, "应用正在退出，不再确认休眠快照");
                     ensure!(seq == s.acknowledged, "休眠快照与已处理通知边界不符");
                     if full_rebuild && s.enabled && s.healthy && seq >= s.invalid_seq {
                         s.eligible = true;
@@ -892,7 +939,7 @@ impl HostFeed {
                     }
                     let fast = s.enabled && s.healthy && s.eligible;
                     let receipt = SnapshotReceipt {
-                        schema: "wanwu.preview-resume.v1".into(),
+                        schema: "quicksearch.preview-resume.v1".into(),
                         host: self.host.clone(),
                         nonce: self.nonce.clone(),
                         scope_key: self.scope.clone(),
@@ -1145,7 +1192,7 @@ pub fn load_handoff_snapshot(
         }
         let receipt = c.hint.receipt.as_ref().context("快速恢复缺少快照收据")?;
         ensure!(
-            receipt.schema == "wanwu.preview-resume.v1"
+            receipt.schema == "quicksearch.preview-resume.v1"
                 && receipt.fast_resume
                 && receipt.nonce == c.endpoint.nonce
                 && receipt.scope_key == scope_key(options)?
@@ -1225,7 +1272,7 @@ fn read_startup_receipt(data_dir: &Path, options: &ScanOptions) -> Result<Option
         Err(error) => return Err(error),
     };
     ensure!(
-        receipt.schema == "wanwu.startup-snapshot.v1"
+        receipt.schema == "quicksearch.startup-snapshot.v1"
             && receipt.scope_key == scope_key(options)?
             && !receipt.cursors.is_empty()
             && receipt.cursors.len() <= 26,
@@ -1249,7 +1296,7 @@ pub fn save_startup_receipt(
     write_json(
         &data_dir.join(STARTUP_RECEIPT),
         &StartupReceipt {
-            schema: "wanwu.startup-snapshot.v1".into(),
+            schema: "quicksearch.startup-snapshot.v1".into(),
             scope_key: scope_key(options)?,
             database,
             cursors: cursors.to_vec(),
@@ -1289,10 +1336,24 @@ pub struct RemoteWatcher {
     worker: Option<JoinHandle<()>>,
     acked: Arc<AtomicU64>,
 }
+fn deliver_batch(
+    wire: WireBatch,
+    callback: &impl Fn(ChangeBatch) -> Result<()>,
+    acknowledge: impl FnOnce(u64) -> Result<()>,
+) -> Result<u64> {
+    let seq = wire.through;
+    let batch = wire.decode()?;
+    if !batch.changes.is_empty() || !batch.errors.is_empty() {
+        callback(batch)?;
+    }
+    acknowledge(seq)?;
+    Ok(seq)
+}
 impl RemoteWatcher {
     pub fn start(
         client: ResumeClient,
-        callback: impl Fn(ChangeBatch) + Send + Sync + 'static,
+        callback: impl Fn(ChangeBatch) -> Result<()> + Send + Sync + 'static,
+        on_failure: impl Fn(String) + Send + 'static,
     ) -> Result<Self> {
         let endpoint = client
             .inner
@@ -1305,14 +1366,7 @@ impl RemoteWatcher {
         let callback = Arc::new(callback);
         let acked = Arc::new(AtomicU64::new(0));
         let deliver = |client: &ResumeClient| -> Result<u64> {
-            let wire = client.poll()?;
-            let seq = wire.through;
-            let batch = wire.decode()?;
-            if !batch.changes.is_empty() || !batch.errors.is_empty() {
-                callback(batch);
-            }
-            client.ack(seq)?;
-            Ok(seq)
+            deliver_batch(client.poll()?, callback.as_ref(), |seq| client.ack(seq))
         };
         acked.store(deliver(&client)?, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1331,48 +1385,24 @@ impl RemoteWatcher {
                         if !notified? {
                             return Ok(None);
                         }
-                        let wire = client.poll()?;
-                        let seq = wire.through;
-                        let batch = wire.decode()?;
-                        if !batch.changes.is_empty() || !batch.errors.is_empty() {
-                            callback(batch);
-                        }
-                        if seq > sequence.load(Ordering::Acquire) {
-                            client.ack(seq)?;
-                        }
+                        let seq = deliver_batch(client.poll()?, callback.as_ref(), |seq| {
+                            if seq > sequence.load(Ordering::Acquire) {
+                                client.ack(seq)?;
+                            }
+                            Ok(())
+                        })?;
                         Ok(Some(seq))
                     })();
                     match result {
                         Ok(Some(seq)) => sequence.store(seq, Ordering::Release),
                         Ok(None) => {}
-                        Err(_) => {
-                            let roots = client
-                                .inner
-                                .lock()
-                                .ok()
-                                .and_then(|c| {
-                                    serde_json::from_str::<(Vec<WirePath>, Vec<WirePath>, bool)>(
-                                        &c.endpoint.scope_key,
-                                    )
-                                    .ok()
-                                })
-                                .map(|(roots, _, _)| {
-                                    roots
-                                        .into_iter()
-                                        .filter_map(|p| p.decode().ok())
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default();
-                            callback(ChangeBatch {
-                                changes: Vec::new(),
-                                errors: roots
-                                    .into_iter()
-                                    .map(|root| WatchError {
-                                        root,
-                                        os_error: 109,
-                                    })
-                                    .collect(),
-                            });
+                        Err(error) => {
+                            // A failed mutation/RPC must not consume the
+                            // host's queue. Keep the original diagnostic for
+                            // the UI instead of inventing a native pipe error.
+                            on_failure(format!(
+                                "后台文件变化接收已停止：{error:#}。未确认的变化仍保留，请重新建立索引。"
+                            ));
                             break;
                         }
                     }
@@ -1830,6 +1860,106 @@ mod tests {
         assert!(!state.eligible);
     }
     #[test]
+    fn sleeping_overflow_retains_one_rescan_until_delivery() {
+        let mut state = State::new(vec!["C:\\".into(), "D:\\".into()], true);
+        state.eligible = true;
+        for id in 0..MAX_PATHS * 4 {
+            state.add(change(&format!("C:\\file-{id}"), ChangeKind::Modified));
+        }
+        assert_eq!(state.overflows, 1);
+        assert_eq!(state.pending.len(), 2);
+        assert!(!state.eligible);
+        let before_scan = state.poll().unwrap();
+        assert_eq!(before_scan.changes.len(), 2);
+        assert!(before_scan.changes.iter().all(|change| change.kind == 2));
+
+        // A change after delivery may happen after the root scanner passed
+        // this file. It must survive ACK and be delivered separately.
+        state.add(change("C:\\after-delivery", ChangeKind::Namespace));
+        state.ack(before_scan.through).unwrap();
+        let after_scan = state.poll().unwrap();
+        assert_eq!(after_scan.changes.len(), 1);
+        assert_eq!(
+            after_scan.changes[0].path.decode().unwrap(),
+            PathBuf::from("C:\\after-delivery")
+        );
+        assert_eq!(after_scan.changes[0].kind, 1);
+    }
+    #[test]
+    fn historical_overflow_allows_proven_replay_but_not_fast_handoff() {
+        let mut state = State::new(vec!["C:\\".into()], true);
+        state.watched.insert("C:\\".into(), true);
+        state.eligible = true;
+        for id in 0..MAX_PATHS + 1 {
+            state.add(change(&format!("C:\\file-{id}"), ChangeKind::Modified));
+        }
+        assert!(state.overflows > 0);
+        assert!(
+            state.monitor_ready(),
+            "native watch coverage is still intact"
+        );
+        assert!(
+            !state.poll().unwrap().fast_valid,
+            "overflow still needs proof"
+        );
+
+        state.add(ChangeBatch {
+            changes: Vec::new(),
+            errors: vec![WatchError {
+                root: "C:\\".into(),
+                os_error: 5,
+            }],
+        });
+        assert!(
+            !state.monitor_ready(),
+            "a stopped native watch remains a failure"
+        );
+    }
+    #[test]
+    fn undelivered_subtree_rescan_does_not_swallow_other_root_or_sibling() {
+        let mut state = State::new(vec!["C:\\".into(), "D:\\".into()], true);
+        state.add(change("C:\\watched", ChangeKind::Rescan));
+        state.add(change("C:\\watched\\inside", ChangeKind::Namespace));
+        state.add(change("C:\\watched-other\\sibling", ChangeKind::Namespace));
+        state.add(change("D:\\outside", ChangeKind::Modified));
+        let batch = state.poll().unwrap();
+        assert_eq!(batch.changes.len(), 3);
+        assert!(batch.changes.iter().any(|change| {
+            change.path.decode().unwrap() == Path::new("C:\\watched-other\\sibling")
+        }));
+        assert!(
+            batch
+                .changes
+                .iter()
+                .any(|change| { change.path.decode().unwrap() == Path::new("D:\\outside") })
+        );
+    }
+    #[test]
+    fn failed_change_application_is_not_acknowledged_and_can_be_retried() {
+        let mut state = State::new(vec!["C:\\".into()], true);
+        state.add(change("C:\\retained.txt", ChangeKind::Namespace));
+        let failed = deliver_batch(
+            state.poll().unwrap(),
+            &|_| bail!("模拟刷新中断"),
+            |seq| state.ack(seq),
+        );
+        assert!(failed.is_err());
+        assert_eq!(state.acknowledged, 0);
+        assert_eq!(state.pending.len(), 1);
+
+        let delivered = deliver_batch(
+            state.poll().unwrap(),
+            &|batch| {
+                assert_eq!(batch.changes[0].path, PathBuf::from("C:\\retained.txt"));
+                Ok(())
+            },
+            |seq| state.ack(seq),
+        )
+        .unwrap();
+        assert_eq!(state.acknowledged, delivered);
+        assert!(state.pending.is_empty());
+    }
+    #[test]
     fn wire_roundtrip_preserves_unicode_and_refuses_unknown_kind() {
         let mut state = State::new(vec!["C:\\".into()], true);
         state.add(change("C:\\中文\\陈.txt", ChangeKind::Modified));
@@ -1869,7 +1999,7 @@ mod tests {
             }
         ));
         let receipt: SnapshotReceipt = serde_json::from_value(serde_json::json!({
-            "schema":"wanwu.preview-resume.v1", "host":{"pid":1,"created":2},
+            "schema":"quicksearch.preview-resume.v1", "host":{"pid":1,"created":2},
             "nonce":"test", "scope_key":"scope", "database":database, "applied_seq":0,
             "prepared_name_bytes":0, "ui_state":null, "fast_resume":true, "reason":null,
         }))

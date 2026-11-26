@@ -357,7 +357,7 @@ mod platform {
             ensure!(!options.roots.is_empty(), "元数据读取范围不能为空");
             let guid = unsafe { windows::Win32::System::Com::CoCreateGuid() }
                 .context("无法建立元数据会话标识")?;
-            let pipe_name = format!(r"\\.\pipe\WanWuMetadata-{}-{guid:?}", std::process::id());
+            let pipe_name = format!(r"\\.\pipe\QuickSearchMetadata-{}-{guid:?}", std::process::id());
             let pipe_wide = wide(&pipe_name);
             let pipe = unsafe {
                 CreateNamedPipeW(
@@ -837,7 +837,7 @@ mod platform {
             "元数据辅助进程需要管理员读取权限"
         );
         ensure!(
-            pipe_name.starts_with(&format!(r"\\.\pipe\WanWuMetadata-{owner_pid}-")),
+            pipe_name.starts_with(&format!(r"\\.\pipe\QuickSearchMetadata-{owner_pid}-")),
             "元数据连接名称无效"
         );
         crate::engine::prepare_path_keys()?;
@@ -896,7 +896,7 @@ mod platform {
             .collect::<io::Result<_>>()?;
         ensure!(!roots.is_empty(), "元数据读取范围不能为空");
         let mut scope = crate::ntfs::backup_privilege::Scope::start();
-        let mut report = serde_json::json!({"schema":"wanwu.metadata-broker.v1","helper_pid":std::process::id(),"helper_created_filetime":created(unsafe {GetCurrentProcess()})?,"helper_executable":executable,"owner_pid":owner_pid,"owner_created_filetime":owner_created,"roots":options.roots,"excluded":options.excluded,"started_unix_ms":now(),"requests_total":0u64,"metadata_requests":0u64,"directory_pages":0u64,"hard_link_requests":0u64,"successful_requests":0u64,"failed_requests":0u64,"reserved_namespace_requests":0u64,"last_reserved_proof":null,"status":"ready","exit_reason":null,"backup_privilege":scope.report()});
+        let mut report = serde_json::json!({"schema":"quicksearch.metadata-broker.v1","helper_pid":std::process::id(),"helper_created_filetime":created(unsafe {GetCurrentProcess()})?,"helper_executable":executable,"owner_pid":owner_pid,"owner_created_filetime":owner_created,"roots":options.roots,"excluded":options.excluded,"started_unix_ms":now(),"requests_total":0u64,"metadata_requests":0u64,"directory_pages":0u64,"hard_link_requests":0u64,"successful_requests":0u64,"failed_requests":0u64,"reserved_namespace_requests":0u64,"last_reserved_proof":null,"status":"ready","exit_reason":null,"backup_privilege":scope.report()});
         persist(data_dir, &mut report)?;
         let mut last_write = std::time::Instant::now();
         let mut directory: Option<Directory> = None;
@@ -1171,7 +1171,7 @@ mod platform {
         fn framed_pipe_preserves_errors_and_poisoned_connections_cannot_reuse_old_replies() {
             let guid = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
             let name = format!(
-                r"\\.\pipe\WanWuMetadataTest-{}-{guid:?}",
+                r"\\.\pipe\QuickSearchMetadataTest-{}-{guid:?}",
                 std::process::id()
             );
             let wide_name = wide(&name);
@@ -1278,7 +1278,7 @@ mod platform {
         fn frame_timeout_case(header_only: bool) {
             let guid = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
             let name = wide(&format!(
-                r"\\.\pipe\WanWuMetadataTimeout-{}-{guid:?}",
+                r"\\.\pipe\QuickSearchMetadataTimeout-{}-{guid:?}",
                 std::process::id()
             ));
             let server = unsafe {

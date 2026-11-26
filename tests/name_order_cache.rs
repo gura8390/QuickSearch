@@ -1,5 +1,5 @@
 use std::sync::atomic::AtomicBool;
-use wanwu_search::{
+use quick_search::{
     engine::{self, Entry, Index, IndexStats, ScanOptions},
     query::{SearchOptions, SortOrder, search, search_reference},
 };

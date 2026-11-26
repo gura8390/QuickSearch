@@ -1,4 +1,4 @@
-use wanwu_search::{
+use quick_search::{
     engine::{Entry, Index, IndexStats},
     query::{SearchOptions, SortOrder, search, search_reference},
 };

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::Path;
-use wanwu_search::{engine::Index, watch::Change};
+use quick_search::{engine::Index, watch::Change};
 
 pub(crate) fn save_snapshot(
     data_dir: &Path,
@@ -37,7 +37,7 @@ pub(crate) fn save_snapshot(
         .map(|change| json!({"path":change.path.to_string_lossy(),"kind":format!("{:?}",change.kind)}))
         .collect();
     let value = json!({
-        "schema":"wanwu.index-error-snapshot.v1",
+        "schema":"quicksearch.index-error-snapshot.v1",
         "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),
         "unix_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "context":context,"total_error_operations":index.stats.errors,
@@ -63,7 +63,7 @@ pub(crate) fn save_snapshot(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use wanwu_search::engine::{ScanOptions, build};
+    use quick_search::engine::{ScanOptions, build};
 
     #[test]
     fn real_missing_root_and_legacy_unknown_counts_survive_snapshot_replace() {

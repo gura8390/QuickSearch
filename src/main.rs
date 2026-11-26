@@ -13,7 +13,7 @@ mod supervisor;
 mod ui;
 use anyhow::{Context, Result};
 use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
-use wanwu_search::{config, engine, query, watch};
+use quick_search::{config, engine, query, watch};
 
 fn main() {
     if let Err(error) = dispatch() {
@@ -85,7 +85,7 @@ fn dispatch() -> Result<()> {
             )?,
             include_hidden: true,
         };
-        return wanwu_search::metadata_broker::run_worker(
+        return quick_search::metadata_broker::run_worker(
             &pipe,
             owner_pid,
             owner_created,
@@ -120,7 +120,7 @@ fn dispatch() -> Result<()> {
             .transpose()?
             .unwrap_or(cfg.excluded);
         let options = engine::ScanOptions {
-            roots,
+            roots: engine::present_roots(&roots),
             excluded,
             include_hidden: cfg.include_hidden,
         };
@@ -148,7 +148,7 @@ fn dispatch() -> Result<()> {
             None
         };
         let built = if args.iter().any(|v| v == "--index-ntfs") {
-            wanwu_search::ntfs::build_with_report(&options, &cancel, &progress).map(
+            quick_search::ntfs::build_with_report(&options, &cancel, &progress).map(
                 |(index, report)| {
                     let output = serde_json::json!({"stats":index.stats,"ntfs":report});
                     (index, output)

@@ -26,6 +26,7 @@ pub struct AppConfig {
     pub regex: bool,
     pub chinese_phonetic: bool,
     pub default_sort: DefaultSort,
+    pub ui_motion: bool,
     pub background_release_seconds: u64,
     pub tray_release_seconds: u64,
 }
@@ -44,6 +45,7 @@ impl Default for AppConfig {
             regex: false,
             chinese_phonetic: true,
             default_sort: DefaultSort::Priority,
+            ui_motion: true,
             background_release_seconds: 30,
             tray_release_seconds: 5,
         }
@@ -54,7 +56,7 @@ pub fn default_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("WanWuSearchPreview")
+        .join("QuickSearch")
 }
 
 pub fn default_roots() -> Vec<PathBuf> {
@@ -146,48 +148,175 @@ impl AppConfig {
 }
 
 #[cfg(windows)]
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+struct ComGuard(bool);
+
 #[cfg(windows)]
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
+impl ComGuard {
+    fn init() -> Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self(false))
+        } else {
+            bail!("无法初始化 Windows COM（{hr:?}）");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn startup_shortcut_path() -> Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Startup, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let dir = unsafe {
+        match SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None) {
+            Ok(raw) => {
+                let text = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0.cast()));
+                text.map(PathBuf::from)
+            }
+            Err(_) => None,
+        }
+    }
+    .or_else(|| {
+        std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        })
+    })
+    .context("无法定位 Windows 启动文件夹")?;
+    Ok(dir.join(format!("{PRODUCT_NAME}.lnk")))
+}
+
+#[cfg(windows)]
+fn normalize_win_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim()
+        .trim_start_matches("\\\\?\\")
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+#[cfg(windows)]
+fn autostart_shortcut_enabled_at(shortcut: &Path, expected_exe: &Path) -> bool {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+    use windows::core::{HSTRING, Interface};
+
+    if !shortcut.is_file() {
+        return false;
+    }
+    let Ok(_com) = ComGuard::init() else {
+        return false;
+    };
+    unsafe {
+        let Ok(link): windows::core::Result<IShellLinkW> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(file): windows::core::Result<IPersistFile> = link.cast() else {
+            return false;
+        };
+        if file
+            .Load(&HSTRING::from(shortcut.as_os_str()), STGM_READ)
+            .is_err()
+        {
+            return false;
+        }
+        let mut target_buf = vec![0u16; 1024];
+        if link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_err()
+        {
+            return false;
+        }
+        let target_len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        let target = PathBuf::from(String::from_utf16_lossy(&target_buf[..target_len]));
+
+        let mut args_buf = vec![0u16; 512];
+        if link.GetArguments(&mut args_buf).is_err() {
+            return false;
+        }
+        let args_len = args_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(args_buf.len());
+        let args = String::from_utf16_lossy(&args_buf[..args_len]);
+
+        normalize_win_path(&target) == normalize_win_path(expected_exe) && args.trim() == "--tray"
+    }
+}
+
+#[cfg(windows)]
+fn write_autostart_shortcut_at(shortcut: &Path, executable: &Path, enabled: bool) -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface, w};
+
+    if !enabled {
+        match std::fs::remove_file(shortcut) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("无法删除启动文件夹中的快捷方式"),
+        }
+    }
+    if let Some(parent) = shortcut.parent() {
+        std::fs::create_dir_all(parent).context("无法访问 Windows 启动文件夹")?;
+    }
+    let _com = ComGuard::init()?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .context("无法创建启动快捷方式对象")?;
+        let exe_h = HSTRING::from(executable.as_os_str());
+        link.SetPath(&exe_h).context("无法设置启动快捷方式目标路径")?;
+        link.SetArguments(w!("--tray"))
+            .context("无法设置启动快捷方式参数")?;
+        if let Some(work_dir) = executable.parent() {
+            link.SetWorkingDirectory(&HSTRING::from(work_dir.as_os_str()))
+                .context("无法设置启动快捷方式工作目录")?;
+        }
+        link.SetIconLocation(&exe_h, 0)
+            .context("无法设置启动快捷方式图标")?;
+        link.SetDescription(w!("极搜"))
+            .context("无法设置启动快捷方式说明")?;
+        let file: IPersistFile = link.cast().context("无法获取快捷方式保存接口")?;
+        file.Save(&HSTRING::from(shortcut.as_os_str()), true)
+            .context("无法保存启动文件夹快捷方式")?;
+    }
+    Ok(())
 }
 
 pub fn autostart_enabled() -> bool {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Registry::*;
-        let mut bytes = 0;
-        let key = wide(RUN_KEY);
-        let name = wide(PRODUCT_NAME);
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut bytes,
-        ) != 0
-        {
+    {
+        let Ok(shortcut) = startup_shortcut_path() else {
             return false;
-        }
-        let mut data = vec![0u16; (bytes as usize).div_ceil(2)];
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            data.as_mut_ptr().cast(),
-            &mut bytes,
-        ) != 0
-        {
+        };
+        let Ok(exe) = std::env::current_exe() else {
             return false;
-        }
-        let value = String::from_utf16_lossy(&data)
-            .trim_end_matches('\0')
-            .to_owned();
-        std::env::current_exe().is_ok_and(|exe| value == format!("\"{}\" --tray", exe.display()))
+        };
+        autostart_shortcut_enabled_at(&shortcut, &exe)
     }
     #[cfg(not(windows))]
     {
@@ -197,44 +326,10 @@ pub fn autostart_enabled() -> bool {
 
 pub fn write_autostart(enabled: bool) -> Result<()> {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Registry::*;
-        let mut handle = std::ptr::null_mut();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut handle,
-            std::ptr::null_mut(),
-        );
-        if status != 0 {
-            bail!("无法打开登录启动设置（Windows 错误 {status}）");
-        }
-        let name = wide(PRODUCT_NAME);
-        let status = if enabled {
-            let executable = std::env::current_exe().context("无法取得程序路径")?;
-            let value = wide(&format!("\"{}\" --tray", executable.display()));
-            RegSetValueExW(
-                handle,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                value.as_ptr().cast(),
-                (value.len() * 2) as u32,
-            )
-        } else {
-            let status = RegDeleteValueW(handle, name.as_ptr());
-            if status == 2 { 0 } else { status }
-        };
-        RegCloseKey(handle);
-        if status != 0 {
-            bail!("无法更新登录启动设置（Windows 错误 {status}）");
-        }
-        Ok(())
+    {
+        let shortcut = startup_shortcut_path()?;
+        let executable = std::env::current_exe().context("无法取得程序路径")?;
+        write_autostart_shortcut_at(&shortcut, &executable, enabled)
     }
     #[cfg(not(windows))]
     {
@@ -263,18 +358,42 @@ mod tests {
         assert!(read.regex);
         assert!(!read.close_to_tray);
         assert!(read.chinese_phonetic);
+        assert!(read.ui_motion);
         assert_eq!(read.default_sort, DefaultSort::Natural);
         let mut disabled = read;
         disabled.chinese_phonetic = false;
+        disabled.ui_motion = false;
         disabled.save(dir.path()).unwrap();
-        assert!(!AppConfig::load(dir.path()).unwrap().chinese_phonetic);
+        let persisted = AppConfig::load(dir.path()).unwrap();
+        assert!(!persisted.chinese_phonetic);
+        assert!(!persisted.ui_motion);
         std::fs::write(dir.path().join("settings.json"), b"{}").unwrap();
-        assert!(AppConfig::load(dir.path()).unwrap().chinese_phonetic);
-        assert_eq!(
-            AppConfig::load(dir.path()).unwrap().default_sort,
-            DefaultSort::Priority
-        );
+        let legacy = AppConfig::load(dir.path()).unwrap();
+        assert!(legacy.chinese_phonetic);
+        assert!(legacy.ui_motion);
+        assert_eq!(legacy.default_sort, DefaultSort::Priority);
         std::fs::write(dir.path().join("settings.json"), b"bad").unwrap();
         assert!(AppConfig::load(dir.path()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_shortcut_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let shortcut = dir.path().join("极搜.lnk");
+        let exe = std::env::current_exe().unwrap();
+        let other = dir.path().join("other.exe");
+
+        assert!(!autostart_shortcut_enabled_at(&shortcut, &exe));
+        write_autostart_shortcut_at(&shortcut, &exe, true).unwrap();
+        assert!(shortcut.is_file());
+        assert!(autostart_shortcut_enabled_at(&shortcut, &exe));
+        assert!(!autostart_shortcut_enabled_at(&shortcut, &other));
+
+        write_autostart_shortcut_at(&shortcut, &exe, false).unwrap();
+        assert!(!shortcut.exists());
+        assert!(!autostart_shortcut_enabled_at(&shortcut, &exe));
+        // 再次禁用已不存在的快捷方式应静默成功。
+        write_autostart_shortcut_at(&shortcut, &exe, false).unwrap();
     }
 }

@@ -15,7 +15,7 @@ fn main() {
         .expect("需要 Windows SDK rc.exe，请使用 scripts/build.ps1");
     assert!(status.success(), "资源编译失败");
     println!(
-        "cargo:rustc-link-arg-bin=WanWuSearch={}",
+        "cargo:rustc-link-arg-bin=QuickSearch={}",
         resource.display()
     );
 }

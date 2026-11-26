@@ -8,7 +8,7 @@ use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use wanwu_search::engine::Index;
+use quick_search::engine::Index;
 use windows::{
     Win32::{
         Foundation::*,

@@ -35,6 +35,19 @@ pub(crate) fn high_contrast() -> bool {
     }
 }
 
+pub(crate) fn system_motion_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) != 0
+            && enabled != 0
+    }
+}
+
 pub(crate) fn caption(hwnd: HWND, high_contrast: bool) {
     let (background, foreground) = if high_contrast {
         (u32::MAX, u32::MAX)
@@ -60,6 +73,60 @@ pub(crate) fn fill(dc: HDC, rect: RECT, color: COLORREF) {
     unsafe { FillRect(dc, &rect, brush(dc, color)) };
 }
 
+fn blend(from: COLORREF, to: COLORREF, progress: f32) -> COLORREF {
+    let progress = progress.clamp(0., 1.);
+    let channel = |shift: u32| {
+        let a = ((from >> shift) & 0xff) as f32;
+        let b = ((to >> shift) & 0xff) as f32;
+        (a + (b - a) * progress).round() as u8
+    };
+    rgb(channel(0), channel(8), channel(16))
+}
+
+pub(crate) fn draw_show_sweep(dc: HDC, bounds: RECT, progress: f32) {
+    let width = bounds.right - bounds.left;
+    let trail = width / 3;
+    let head = bounds.left + ((width + trail) as f32 * progress) as i32;
+    for step in 0..8 {
+        let left = (head - trail + step * trail / 8).max(bounds.left);
+        let right = (head - trail + (step + 1) * trail / 8).min(bounds.right);
+        if left < right {
+            fill(
+                dc,
+                RECT {
+                    left,
+                    right,
+                    ..bounds
+                },
+                blend(LINE, BLUE, (step + 1) as f32 / 10.),
+            );
+        }
+    }
+}
+
+pub(crate) fn draw_focus_accent(dc: HDC, bounds: RECT, strength: f32) {
+    if strength > 0. {
+        let margin = ((bounds.right - bounds.left) as f32 * (1. - strength) * 0.32) as i32;
+        fill(
+            dc,
+            RECT {
+                left: bounds.left + margin,
+                right: bounds.right - margin,
+                ..bounds
+            },
+            blend(TOP, BLUE, 0.56 * strength),
+        );
+    }
+}
+
+pub(crate) fn draw_result_accent(dc: HDC, mut bounds: RECT, progress: f32) {
+    let remaining = 1. - progress;
+    let advance = 1. - remaining * remaining * remaining;
+    bounds.right = bounds.left + ((bounds.right - bounds.left) as f32 * advance) as i32;
+    let strength = (progress * 6.).min(1.) * (remaining * 2.).min(1.);
+    fill(dc, bounds, blend(WHITE, BLUE, 0.77 * strength));
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Button {
     Primary,
@@ -69,27 +136,57 @@ pub(crate) enum Button {
     Category(bool),
 }
 
-pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: u32) {
+pub(crate) fn button_level(draw: &NMCUSTOMDRAW) -> u8 {
+    if draw.uItemState & CDIS_SELECTED != 0 {
+        2
+    } else if draw.uItemState & CDIS_HOT != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: u32, level: f32) {
     use Button::*;
 
     let dc = draw.hdc;
     let rect = draw.rc;
-    let active = draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
-    let pressed = draw.uItemState & CDIS_SELECTED != 0;
-    let (background, border, foreground) = match style {
-        Primary if pressed => (rgb(13, 66, 154), BLUE, WHITE),
-        Primary if active => (rgb(21, 80, 174), BLUE, WHITE),
-        Primary => (BLUE, BLUE, WHITE),
-        Outline if active => (rgb(220, 233, 250), BLUE, BLUE),
-        Outline => (rgb(247, 250, 255), BLUE, BLUE),
-        Secondary if active => (rgb(222, 233, 247), rgb(154, 177, 208), TEXT),
-        Secondary => (rgb(247, 250, 255), LINE, TEXT),
-        Link if active => (rgb(222, 233, 247), rgb(222, 233, 247), BLUE),
-        Link => (TOP, TOP, BLUE),
-        Category(true) if active => (rgb(210, 228, 251), BLUE, BLUE),
-        Category(true) => (rgb(225, 238, 255), rgb(125, 166, 222), BLUE),
-        Category(false) if active => (rgb(234, 242, 252), rgb(154, 177, 208), TEXT),
-        Category(false) => (rgb(247, 250, 255), LINE, TEXT),
+    let [idle, hot, pressed] = match style {
+        Primary => [
+            [BLUE, BLUE, WHITE],
+            [rgb(21, 80, 174), BLUE, WHITE],
+            [rgb(13, 66, 154), BLUE, WHITE],
+        ],
+        Outline => [
+            [rgb(247, 250, 255), BLUE, BLUE],
+            [rgb(220, 233, 250), BLUE, BLUE],
+            [rgb(207, 225, 249), BLUE, BLUE],
+        ],
+        Secondary => [
+            [rgb(247, 250, 255), LINE, TEXT],
+            [rgb(222, 233, 247), rgb(154, 177, 208), TEXT],
+            [rgb(209, 224, 243), rgb(125, 166, 222), TEXT],
+        ],
+        Link => [
+            [TOP, TOP, BLUE],
+            [rgb(222, 233, 247), rgb(222, 233, 247), BLUE],
+            [rgb(209, 224, 243), rgb(209, 224, 243), BLUE],
+        ],
+        Category(true) => [
+            [rgb(225, 238, 255), rgb(125, 166, 222), BLUE],
+            [rgb(215, 232, 253), BLUE, BLUE],
+            [rgb(204, 224, 250), BLUE, BLUE],
+        ],
+        Category(false) => [
+            [rgb(247, 250, 255), LINE, TEXT],
+            [rgb(234, 242, 252), rgb(154, 177, 208), TEXT],
+            [rgb(221, 235, 252), rgb(125, 166, 222), BLUE],
+        ],
+    };
+    let [background, border, foreground] = if level <= 1. {
+        std::array::from_fn(|i| blend(idle[i], hot[i], level))
+    } else {
+        std::array::from_fn(|i| blend(hot[i], pressed[i], level - 1.))
     };
 
     unsafe {
