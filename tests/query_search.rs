@@ -15,7 +15,7 @@ fn fixture() -> Index {
         ("Ärger.RS", 1, 0, 4096, 1_700_000_040),
         ("empty", 1, 0x10, 0, 1_700_000_050),
         ("report old.txt", 2, 0, 12, 1_700_000_060),
-        ("deleted.txt", 2, 0x8000_0000, 9, 1_700_000_070),
+        ("deleted.txt", 2, 0x8000, 9, 1_700_000_070),
         ("report final.txt", 0, 0, 1024, 1_700_000_080),
         ("document report.txt", 0, 0x10, 0, 1_700_000_090),
     ];
@@ -24,7 +24,7 @@ fn fixture() -> Index {
     for (name, parent, attributes, size, modified) in rows {
         entries.push(Entry {
             name_start: names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: name.len() as u16,
             parent,
             attributes,
             size,
@@ -230,7 +230,7 @@ fn persisted_bad_utf8_and_corrupted_entries_are_chinese_errors() {
     );
     let index = fixture();
     let mut entries = index.entries().to_vec();
-    entries[4].name_len = u32::MAX;
+    entries[4].name_len = u16::MAX;
     assert!(
         Index::from_parts(
             entries,

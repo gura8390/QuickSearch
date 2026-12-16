@@ -4,7 +4,7 @@
 //! 所有原始卷句柄都仅以读取权限打开；不会创建/更改 USN 日志或写入卷。
 use crate::engine::{
     self, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, Entry, Index, IndexDiagnostic,
-    IndexStats, ScanOptions, ScanProgress, entry_size_u32, entry_time_u32,
+    IndexStats, ScanOptions, ScanProgress, entry_attributes, entry_size_u32, entry_time_u32,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -514,9 +514,9 @@ const MAX_METADATA_VALUE: u64 = 64 * 1024 * 1024;
 fn windows_attributes(raw: u32, record_flags: u16) -> u32 {
     // NTFS SI 中 $Txf 等内部记录会使用 0x80000000；它不是 Win32 文件属性，
     // 不能泄漏到本程序保留的删除标记。目录类型以 FILE_RECORD 标志为准。
-    (raw & 0x0fff_ffff & !ATTR_DIRECTORY)
+    (raw & 0x0fff_ffff & !u32::from(ATTR_DIRECTORY))
         | if record_flags & 2 != 0 {
-            ATTR_DIRECTORY
+            u32::from(ATTR_DIRECTORY)
         } else {
             0
         }
@@ -1033,7 +1033,7 @@ mod windows {
                     reference,
                     parent,
                     reason,
-                    directory: read_u32(record, 52)? & ATTR_DIRECTORY != 0,
+                    directory: read_u32(record, 52)? & u32::from(ATTR_DIRECTORY) != 0,
                     name,
                 });
             }
@@ -1136,7 +1136,7 @@ mod windows {
                 size: record.size.unwrap_or(0),
                 attributes: record.attributes.unwrap_or(0)
                     | if record.flags & 2 != 0 {
-                        ATTR_DIRECTORY
+                        u32::from(ATTR_DIRECTORY)
                     } else {
                         0
                     },
@@ -1517,13 +1517,25 @@ mod windows {
             return None;
         }
         if let Some(value) = &bootstrap.bitmap_value {
-            return (value.len() >= needed).then(|| value[..needed].to_vec());
+            return (value.len() >= needed && mft_record_in_use(&value[..needed], 0))
+                .then(|| value[..needed].to_vec());
         }
         let size = bootstrap.bitmap_size?;
         if size < needed as u64 || bootstrap.bitmap_runs.is_empty() {
             return None;
         }
-        volume.read_stream(&bootstrap.bitmap_runs, 0, needed).ok()
+        let bitmap = volume.read_stream(&bootstrap.bitmap_runs, 0, needed).ok()?;
+        // Record 0 ($MFT itself) must be marked in use. A zero or bogus bitmap
+        // disables the skip rather than risking missing live entries.
+        mft_record_in_use(&bitmap, 0).then_some(bitmap)
+    }
+
+    fn mft_record_in_use(bitmap: &[u8], number: u64) -> bool {
+        let byte = number / 8;
+        usize::try_from(byte)
+            .ok()
+            .and_then(|byte| bitmap.get(byte))
+            .is_some_and(|value| value & (1 << (number % 8)) != 0)
     }
 
     struct DirectoryName {
@@ -1832,7 +1844,7 @@ mod windows {
             "脱机父目录存在未验证的标准属性或名称扩展（FRN {reference:016X}）"
         );
         let attributes = record.attributes.context("脱机目录缺少标准属性")?;
-        if attributes & ATTR_REPARSE_POINT != 0 {
+        if attributes & u32::from(ATTR_REPARSE_POINT) != 0 {
             return Ok(None);
         }
         ensure!(links.len() == 1, "脱机目录没有唯一可验证的 Win32 父项");
@@ -2392,11 +2404,10 @@ mod windows {
                 .enumerate()
             {
                 let number = offset / record_size as u64 + part as u64;
-                if let Some(bitmap) = &bitmap {
-                    let byte = (number / 8) as usize;
-                    if byte >= bitmap.len() || bitmap[byte] & (1 << (number % 8)) == 0 {
-                        continue;
-                    }
+                if let Some(bitmap) = &bitmap
+                    && !mft_record_in_use(bitmap, number)
+                {
+                    continue;
                 }
                 let parsed = parse_record(
                     &mut volume,
@@ -2558,7 +2569,7 @@ mod windows {
                 continue;
             }
             let node = &nodes[record_map[(link.file & RECORD_MASK) as usize] as usize];
-            if !options.include_hidden && node.attributes & ATTR_HIDDEN != 0 {
+            if !options.include_hidden && node.attributes & u32::from(ATTR_HIDDEN) != 0 {
                 continue;
             }
             let state = if let Some(&state) = parent_ids.get(&link.parent) {
@@ -2598,9 +2609,9 @@ mod windows {
                         id != u32::MAX && nodes[id as usize].reference == ancestor,
                         "MFT 父目录引用序列不匹配"
                     );
-                    if nodes[id as usize].attributes & ATTR_REPARSE_POINT != 0
+                    if nodes[id as usize].attributes & u32::from(ATTR_REPARSE_POINT) != 0
                         || (!options.include_hidden
-                            && nodes[id as usize].attributes & ATTR_HIDDEN != 0)
+                            && nodes[id as usize].attributes & u32::from(ATTR_HIDDEN) != 0)
                     {
                         skip = true;
                         break;
@@ -2649,9 +2660,9 @@ mod windows {
             let id = entries.len() as u32;
             entries.push(Entry {
                 name_start: link.start,
-                name_len: link.length,
+                name_len: u16::try_from(link.length).context("MFT 文件名超过容量上限")?,
                 parent: state.id,
-                attributes: node.attributes,
+                attributes: entry_attributes(node.attributes),
                 size: entry_size_u32(size),
                 modified: entry_time_u32(modified),
             });
@@ -2783,7 +2794,9 @@ mod windows {
                 {
                     paths.insert(resolver.resolve(parent, names, index.names.as_bytes(), &name)?);
                 }
-                if attributes & ATTR_DIRECTORY != 0 && reason & (0x0000_0100 | 0x0000_2000) != 0 {
+                if attributes & u32::from(ATTR_DIRECTORY) != 0
+                    && reason & (0x0000_0100 | 0x0000_2000) != 0
+                {
                     let (name_start, name_len) = index.intern_name(&name)?;
                     names.insert(
                         reference,
@@ -3033,7 +3046,9 @@ mod windows {
             );
             let first = read_u16(&bytes, 20).unwrap() as usize;
             bytes[first + 56..first + 60]
-                .copy_from_slice(&(ATTR_DIRECTORY | ATTR_REPARSE_POINT).to_le_bytes());
+                .copy_from_slice(
+                    &(u32::from(ATTR_DIRECTORY) | u32::from(ATTR_REPARSE_POINT)).to_le_bytes(),
+                );
             assert_eq!(
                 decode_current_directory(&mut volume(), &mut ioctl_response(&bytes, 42), expected)
                     .unwrap(),
@@ -3354,6 +3369,18 @@ mod windows {
             let mut bytes = fixture();
             bytes[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(parse_record(&mut volume(), &mut bytes, 42, false, None).is_err());
+        }
+
+        #[test]
+        fn mft_bitmap_bits_and_missing_bytes_are_checked_safely() {
+            let bitmap = [0b0000_0101u8, 0x80];
+            assert!(mft_record_in_use(&bitmap, 0));
+            assert!(!mft_record_in_use(&bitmap, 1));
+            assert!(mft_record_in_use(&bitmap, 2));
+            assert!(mft_record_in_use(&bitmap, 15));
+            assert!(!mft_record_in_use(&bitmap, 16));
+            assert!(!mft_record_in_use(&bitmap, u64::MAX));
+            assert!(!mft_record_in_use(&[], 0));
         }
 
         #[test]

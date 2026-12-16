@@ -2995,7 +2995,7 @@ impl App {
         if index
             .entries()
             .get(entry_id)
-            .is_none_or(|entry| entry.attributes & 0x80000000 != 0)
+            .is_none_or(|entry| entry.attributes & 0x8000 != 0)
         {
             drop(index);
             self.selection = None;
@@ -3031,7 +3031,7 @@ impl App {
             if index
                 .entries()
                 .get(anchor_id)
-                .is_some_and(|entry| entry.attributes & 0x80000000 == 0)
+                .is_some_and(|entry| entry.attributes & 0x8000 == 0)
                 && crate::search_category::target(&index, anchor_id, applications) == anchor.path
             {
                 self.ids.iter().position(|id| *id == anchor.entry_id)
@@ -3070,7 +3070,7 @@ impl App {
                     index
                         .entries()
                         .get(entry_id as usize)
-                        .filter(|entry| entry.attributes & 0x80000000 == 0)
+                        .filter(|entry| entry.attributes & 0x8000 == 0)
                         .map(|_| SelectionAnchor {
                             entry_id,
                             revision: self.displayed_revision,
@@ -3712,7 +3712,7 @@ impl App {
                             self.queue_search();
                             return;
                         }
-                        if data.entries()[index].attributes & 0x80000000 != 0 {
+                        if data.entries()[index].attributes & 0x8000 != 0 {
                             drop(data);
                             self.notice("项目已变更，请重新选择。".into());
                             self.queue_search();
@@ -5188,7 +5188,7 @@ pub(crate) fn result_cell_text(
     applications: bool,
 ) -> Option<String> {
     let entry = index.entries().get(id)?;
-    if entry.attributes & 0x80000000 != 0 {
+    if entry.attributes & 0x8000 != 0 {
         return None;
     }
     Some(match column {

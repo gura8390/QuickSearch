@@ -4,24 +4,24 @@ use rayon::prelude::*;
 use std::ops::Range;
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
-const BLOCK: usize = 64;
+pub(crate) const BLOCK: usize = 32;
 const GRAM_BYTES: usize = 2;
-const WORD_BYTES: usize = std::mem::size_of::<u64>();
+const WORD_BYTES: usize = std::mem::size_of::<u32>();
 
 fn folded(byte: u8) -> u8 {
     byte.to_ascii_lowercase()
 }
 
-fn gram_bits(pair: &[u8]) -> u64 {
+fn gram_bits(pair: &[u8]) -> u32 {
     let value = u32::from(folded(pair[0])) | (u32::from(folded(pair[1])) << 8);
     let mixed = value.wrapping_mul(0x9e37_79b1);
     let mixed = mixed ^ (mixed >> 16);
-    (1u64 << (mixed & 63)) | (1u64 << ((mixed >> 6) & 63))
+    (1u32 << (mixed & 31)) | (1u32 << ((mixed >> 5) & 31))
 }
 
 /// Eligibility is additionally restricted by query's parsed expression. This
 /// function only prepares the exact same folded byte grams as the name table.
-pub(crate) fn query_mask(text: &str) -> Option<u64> {
+pub(crate) fn query_mask(text: &str) -> Option<u32> {
     (text.is_ascii() && text.len() >= GRAM_BYTES).then(|| {
         text.as_bytes()
             .windows(GRAM_BYTES)
@@ -29,9 +29,9 @@ pub(crate) fn query_mask(text: &str) -> Option<u64> {
     })
 }
 
-fn signature(name: Option<&str>) -> u64 {
+fn signature(name: Option<&str>) -> u32 {
     let Some(name) = name else {
-        return u64::MAX;
+        return u32::MAX;
     };
     // Broad fallback is deliberate: e.g. Unicode simple-fold aliases, 〇 and
     // extended dictionary characters must survive when phonetics are enabled.
@@ -41,23 +41,22 @@ fn signature(name: Option<&str>) -> u64 {
         || name == ".."
         || memchr::memchr3(0, b'/', b'\\', name.as_bytes()).is_some()
     {
-        return u64::MAX;
+        return u32::MAX;
     }
     name.as_bytes()
         .windows(GRAM_BYTES)
         .fold(0, |mask, pair| mask | gram_bits(pair))
 }
 
-/// Safe in-place 64x64 bit transpose. Input rows are per-entry signatures;
+/// Safe in-place 32x32 bit transpose. Input rows are per-entry signatures;
 /// output row b is the bitmap of entries containing signature bit b.
-fn transpose(rows: &mut [u64; BLOCK]) {
+fn transpose(rows: &mut [u32; BLOCK]) {
     for (shift, mask) in [
-        (1, 0x5555_5555_5555_5555),
-        (2, 0x3333_3333_3333_3333),
-        (4, 0x0f0f_0f0f_0f0f_0f0f),
-        (8, 0x00ff_00ff_00ff_00ff),
-        (16, 0x0000_ffff_0000_ffff),
-        (32, 0x0000_0000_ffff_ffff),
+        (1, 0x5555_5555u32),
+        (2, 0x3333_3333u32),
+        (4, 0x0f0f_0f0fu32),
+        (8, 0x00ff_00ffu32),
+        (16, 0x0000_ffffu32),
     ] {
         for row in 0..BLOCK {
             if row & shift == 0 {
@@ -76,7 +75,7 @@ fn words_for(entries: usize) -> Option<usize> {
 
 #[derive(Debug)]
 pub(crate) struct NameGram {
-    planes: Vec<u64>,
+    planes: Vec<u32>,
     len: usize,
 }
 
@@ -102,7 +101,7 @@ impl NameGram {
             return None;
         }
         planes.resize(words, 0);
-        let fill = |(block, output): (usize, &mut [u64])| {
+        let fill = |(block, output): (usize, &mut [u32])| {
             // No N-entry signature intermediate. At most one 512-byte block
             // per executing worker exists outside the final allocation.
             let mut rows = [0; BLOCK];
@@ -131,7 +130,7 @@ impl NameGram {
     }
 
     /// Performs one plane-AND per block, never one whole AND per Entry.
-    pub(crate) fn candidate_mask(&self, block: usize, required: u64) -> u64 {
+    pub(crate) fn candidate_mask(&self, block: usize, required: u32) -> u32 {
         let Some(start) = block.checked_mul(BLOCK) else {
             return 0;
         };
@@ -140,9 +139,9 @@ impl NameGram {
         }
         let valid = (self.len - start).min(BLOCK);
         let mut candidates = if valid == BLOCK {
-            u64::MAX
+            u32::MAX
         } else {
-            (1u64 << valid) - 1
+            (1u32 << valid) - 1
         };
         let mut required = required;
         while required != 0 && candidates != 0 {
@@ -153,7 +152,7 @@ impl NameGram {
         candidates
     }
 
-    pub(crate) fn candidates(&self, required: u64, range: Range<usize>) -> CandidateIds<'_> {
+    pub(crate) fn candidates(&self, required: u32, range: Range<usize>) -> CandidateIds<'_> {
         CandidateIds {
             table: self,
             required,
@@ -165,12 +164,12 @@ impl NameGram {
         }
     }
 
-    fn write_row(&mut self, id: usize, value: u64) {
+    fn write_row(&mut self, id: usize, value: u32) {
         let start = id / BLOCK * BLOCK;
-        let slot = 1u64 << (id % BLOCK);
+        let slot = 1u32 << (id % BLOCK);
         for bit in 0..BLOCK {
             let plane = &mut self.planes[start + bit];
-            *plane = (*plane & !slot) | if value & (1u64 << bit) != 0 { slot } else { 0 };
+            *plane = (*plane & !slot) | if value & (1u32 << bit) != 0 { slot } else { 0 };
         }
     }
 
@@ -218,11 +217,11 @@ impl NameGram {
 
 pub(crate) struct CandidateIds<'a> {
     table: &'a NameGram,
-    required: u64,
+    required: u32,
     start: usize,
     end: usize,
     block: usize,
-    bits: u64,
+    bits: u32,
     bits_base: usize,
 }
 
@@ -243,10 +242,10 @@ impl Iterator for CandidateIds<'_> {
             let lower = self.start.saturating_sub(base).min(BLOCK);
             let upper = (self.end - base).min(BLOCK);
             if lower != 0 {
-                bits &= u64::MAX << lower;
+                bits &= u32::MAX << lower;
             }
             if upper != BLOCK {
-                bits &= (1u64 << upper) - 1;
+                bits &= (1u32 << upper) - 1;
             }
             self.bits = bits;
             self.bits_base = base;
@@ -264,9 +263,9 @@ mod tests {
         for row in 0..BLOCK {
             for bit in 0..BLOCK {
                 let mut input = [0; BLOCK];
-                input[row] = 1u64 << bit;
+                input[row] = 1u32 << bit;
                 transpose(&mut input);
-                assert_eq!(input[bit], 1u64 << row);
+                assert_eq!(input[bit], 1u32 << row);
                 assert_eq!(input.iter().map(|word| word.count_ones()).sum::<u32>(), 1);
             }
         }
@@ -274,7 +273,7 @@ mod tests {
         let mut state = 0x9d37_01cd_e001_b2e4u64;
         for row in &mut random {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *row = state;
+            *row = state as u32;
         }
         let original = random;
         transpose(&mut random);

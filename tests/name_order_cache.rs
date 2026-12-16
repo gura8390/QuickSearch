@@ -30,7 +30,7 @@ fn cold_sparse_dense_bitmap_all_ids_and_all_options_equal_reference() {
         let name = format!("{prefix}_{:05}.txt", i / 3);
         entries.push(Entry {
             name_start: names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: name.len() as u16,
             parent: i % 3,
             attributes: 0,
             size: i,

@@ -177,8 +177,8 @@ fn typed_kernel_changes_preserve_directory_children_and_update_namespace() {
     set_attributes(&directory, changed_attributes);
     wait_for(&state, "目录属性的真实Action=3", |observed| {
         modified_seen(observed, after, &directory)
-            && observed.index.entries()[directory_id].attributes & FILE_ATTRIBUTE_ARCHIVE
-                == changed_attributes & FILE_ATTRIBUTE_ARCHIVE
+            && observed.index.entries()[directory_id].attributes & FILE_ATTRIBUTE_ARCHIVE as u16
+                == (changed_attributes & FILE_ATTRIBUTE_ARCHIVE) as u16
     });
     {
         let observed = state.lock().unwrap();

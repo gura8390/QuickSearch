@@ -91,7 +91,7 @@ pub(crate) fn deduplicate_names_with_spare(
         let hash = hash_builder.hash_one(name);
         let offset = match spans.entry(
             hash,
-            |span| span.len == entry.name_len && span_name(arena, span) == name,
+            |span| span.len == u32::from(entry.name_len) && span_name(arena, span) == name,
             hash_span,
         ) {
             TableEntry::Occupied(slot) => slot.get().offset,
@@ -103,7 +103,7 @@ pub(crate) fn deduplicate_names_with_spare(
                 let offset = compact_len as u32;
                 let _ = slot.insert(InternSpan {
                     start: entry.name_start,
-                    len: entry.name_len,
+                    len: u32::from(entry.name_len),
                     offset,
                 });
                 compact_len = next;
@@ -153,9 +153,9 @@ fn deduplicate_names(entries: &mut [Entry], arena: &str) -> Result<Option<String
 mod tests {
     use super::*;
 
-    const DELETED: u32 = 0x8000_0000;
+    const DELETED: u16 = 0x8000;
 
-    fn fixture(names: &[(&str, u32)]) -> (Vec<Entry>, String) {
+    fn fixture(names: &[(&str, u16)]) -> (Vec<Entry>, String) {
         let mut arena = String::from("unreferenced-prefix:");
         let entries = names
             .iter()
@@ -165,7 +165,7 @@ mod tests {
                 arena.push_str(name);
                 Entry {
                     name_start: start,
-                    name_len: name.len() as u32,
+                    name_len: name.len() as u16,
                     parent: (id as u32).wrapping_mul(7),
                     attributes: *attributes,
                     size: 101 + id as u32 * 13,
@@ -193,9 +193,9 @@ mod tests {
             .map(|entry| {
                 (
                     entry.name_start,
-                    entry.name_len,
+                    u32::from(entry.name_len),
                     entry.parent,
-                    entry.attributes,
+                    u32::from(entry.attributes),
                     entry.size,
                     entry.modified,
                 )

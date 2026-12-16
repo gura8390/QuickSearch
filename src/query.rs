@@ -12,8 +12,8 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, sync::Arc, time::Instant};
 
-const DIRECTORY: u32 = 0x10;
-const DELETED: u32 = 0x8000_0000;
+const DIRECTORY: u16 = 0x10;
+const DELETED: u16 = 0x8000;
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEPTH: usize = 64;
 
@@ -1087,7 +1087,7 @@ fn entry_name<'a>(index: &Index, names: &'a str, id: usize) -> &'a str {
     &names[start..start + entry.name_len as usize]
 }
 
-fn name_parts(name: &str, attributes: u32) -> (&str, &str) {
+fn name_parts(name: &str, attributes: u16) -> (&str, &str) {
     if attributes & (DIRECTORY | ATTR_APPLICATION_ENTRY) == 0
         && let Some((stem, extension)) = name.rsplit_once('.')
         && !stem.is_empty()
@@ -1274,7 +1274,7 @@ pub(crate) fn compare_name_ids(index: &Index, left: u32, right: u32) -> Ordering
 // Each numeric token starts at '0' relative to non-digits, then stores
 // significant length followed by significant digits. Truncation can only
 // make keys collide. A long run saturates length and ends the key early.
-pub(crate) fn name_prefix_key(name: &str, attributes: u32) -> u64 {
+pub(crate) fn name_prefix_key(name: &str, attributes: u16) -> u64 {
     stem_prefix_key(name_parts(name, attributes).0)
 }
 
@@ -1630,7 +1630,7 @@ fn refresh_matching_rows<'a>(
     original_ids: &[u32],
     expression: &Expr,
     options: &SearchOptions,
-) -> Vec<(u32, &'a str, &'a str, u32, u64, u64)> {
+) -> Vec<(u32, &'a str, &'a str, u16, u64, u64)> {
     let mut rows = Vec::new();
     let mut full_path = String::new();
     let mut phonetic = PhoneticScratch::default();
@@ -1976,10 +1976,10 @@ fn search_parallel(
 #[derive(Clone, Copy)]
 struct NameFilter<'a> {
     grams: &'a crate::name_gram::NameGram,
-    required: u64,
+    required: u32,
 }
 
-fn simple_name_gram_mask(expression: &Expr) -> Option<u64> {
+fn simple_name_gram_mask(expression: &Expr) -> Option<u32> {
     let Expr::Term(Term::Text(
         Target::Name,
         Matcher::Literal {
@@ -2348,7 +2348,6 @@ fn parallel_name_order(
             let mut total = 0usize;
             let mut scratch = String::new();
             let mut phonetic_scratch = PhoneticScratch::default();
-            let block_count = words.len();
             let mut visit = |id| -> Result<()> {
                 let Some(mut candidate) = checked_candidate(index, id, options, &mut scratch)?
                 else {
@@ -2362,12 +2361,14 @@ fn parallel_name_order(
                 Ok(())
             };
             if let Some(filter) = name_filter {
+                let gram_block = crate::name_gram::BLOCK;
+                let block_count = (end - begin).div_ceil(gram_block);
                 for offset in 0..block_count {
-                    let block = begin / 64 + offset;
-                    // One plane intersection per 64 IDs, never per entry.
+                    let block = begin / gram_block + offset;
+                    // One plane intersection per 32 IDs, never per entry.
                     let mut candidates = filter.grams.candidate_mask(block, filter.required);
                     while candidates != 0 {
-                        let id = block * 64 + candidates.trailing_zeros() as usize;
+                        let id = block * gram_block + candidates.trailing_zeros() as usize;
                         if id >= end {
                             break;
                         }
@@ -2508,7 +2509,7 @@ mod tests {
             index.names = name.into();
             index.entries.push(crate::engine::Entry {
                 name_start: 0,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes,
                 size,
@@ -2637,7 +2638,7 @@ mod tests {
             index.names.push_str(name);
             index.entries.push(crate::engine::Entry {
                 name_start,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes,
                 size: 0,
@@ -2818,12 +2819,12 @@ mod tests {
     fn exact_parent_scope_preserves_unicode_aliases_live_entries_and_sorting() {
         use crate::engine::Entry;
 
-        fn entry(names: &mut String, name: &str, parent: u32, attributes: u32, size: u32) -> Entry {
+        fn entry(names: &mut String, name: &str, parent: u32, attributes: u16, size: u32) -> Entry {
             let name_start = names.len() as u32;
             names.push_str(name);
             Entry {
                 name_start,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent,
                 attributes,
                 size,
@@ -3121,7 +3122,7 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             entries.push(Entry {
                 name_start: arena.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes: if i == 4 { DIRECTORY } else { 0 },
                 size: 0,
@@ -3176,7 +3177,7 @@ mod tests {
             if invalid_parent {
                 last.parent = u32::MAX;
             } else {
-                last.name_len = u32::MAX;
+                last.name_len = u16::MAX;
             }
             assert!(search_reference(&index, "", &options, usize::MAX).is_err());
             assert!(search(&index, "", &options, usize::MAX).is_err());
@@ -3224,7 +3225,7 @@ mod tests {
                 names.push_str(name);
                 entries.push(Entry {
                     name_start: start,
-                    name_len: name.len() as u32,
+                    name_len: name.len() as u16,
                     parent,
                     attributes,
                     size,
@@ -3519,7 +3520,7 @@ mod tests {
             ] {
                 entries.push(Entry {
                     name_start: names.len() as u32,
-                    name_len: name.len() as u32,
+                    name_len: name.len() as u16,
                     parent: parent as u32,
                     attributes: 0,
                     size: 1,
@@ -3634,7 +3635,7 @@ mod tests {
                 let id = entries.len();
                 entries.push(Entry {
                     name_start: names.len() as u32,
-                    name_len: spelling.len() as u32,
+                    name_len: spelling.len() as u16,
                     parent,
                     attributes: 0,
                     size: (id % 3) as u32,
@@ -3741,7 +3742,7 @@ mod tests {
                 let ((start, len), parent) = patterns[id % patterns.len()];
                 Entry {
                     name_start: start,
-                    name_len: len,
+                    name_len: len as u16,
                     parent,
                     attributes: 0,
                     size: (id % 7) as u32,
@@ -3997,7 +3998,7 @@ mod tests {
         for (id, name) in cases.iter().enumerate() {
             entries.push(Entry {
                 name_start: names.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: (id % 3) as u32,
                 attributes: 0,
                 size: 0,
@@ -4075,7 +4076,7 @@ mod tests {
             index.names.push_str(name);
             index.entries.push(crate::engine::Entry {
                 name_start,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes,
                 size: 0,
@@ -4159,7 +4160,7 @@ mod tests {
         for (name, attributes) in [("zz.exe", 0), ("ab.bin", 0), ("aa", DIRECTORY)] {
             let mut entry = index.entries[0];
             entry.name_start = index.names.len() as u32;
-            entry.name_len = name.len() as u32;
+            entry.name_len = name.len() as u16;
             entry.attributes = attributes;
             index.names.push_str(name);
             index.entries.push(entry);
@@ -4620,7 +4621,7 @@ mod tests {
             ] {
                 index.entries.push(Entry {
                     name_start: index.names.len() as u32,
-                    name_len: name.len() as u32,
+                    name_len: name.len() as u16,
                     parent: parent as u32,
                     attributes: 0,
                     size: 1,

@@ -4,7 +4,7 @@ use quick_search::engine::{Entry, Index, IndexStats};
 use quick_search::query::{SearchOptions, SearchResult, SortOrder, search};
 
 const PARENTS: [&str; 2] = [r"C:\plain", r"C:\陈\项目"];
-const ROWS: [(&str, u32, u32); 14] = [
+const ROWS: [(&str, u32, u16); 14] = [
     ("ifReport.txt", 0, 0),
     ("陈Report.txt", 0, 0),
     ("趁Report.txt", 0, 0),
@@ -16,7 +16,7 @@ const ROWS: [(&str, u32, u32); 14] = [
     ("陈report.txt", 0, 0),
     ("重.txt", 0, 0),
     ("行.rs", 1, 0),
-    ("if.txt", 0, 0x8000_0000),
+    ("if.txt", 0, 0x8000),
     ("report", 1, 0x10),
     ("literal.if", 0, 0),
 ];
@@ -37,7 +37,7 @@ fn fixture() -> Index {
     for (ordinal, (name, parent, attributes)) in ROWS.into_iter().enumerate() {
         entries.push(Entry {
             name_start: names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: name.len() as u16,
             parent,
             attributes,
             size: ordinal as u32 * 100,

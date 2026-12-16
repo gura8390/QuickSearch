@@ -35,7 +35,7 @@ fn large_index_with_prefixes(prefixes: &[&str]) -> Index {
         );
         let deleted = id % 101 == 0;
         let folder = id % 13 == 0;
-        let attributes = if deleted { 0x8000_0000 } else { 0 } | if folder { 0x10 } else { 0 };
+        let attributes = if deleted { 0x8000 } else { 0 } | if folder { 0x10 } else { 0 };
         if !deleted {
             if folder {
                 stats.folders += 1;
@@ -45,7 +45,7 @@ fn large_index_with_prefixes(prefixes: &[&str]) -> Index {
         }
         entries.push(Entry {
             name_start: names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: name.len() as u16,
             parent: id % 3,
             attributes,
             size: id * 7,

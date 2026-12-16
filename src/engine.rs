@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const ATTR_DIRECTORY: u32 = 0x10;
-pub const ATTR_HIDDEN: u32 = 0x2;
-pub const ATTR_REPARSE_POINT: u32 = 0x400;
+pub const ATTR_DIRECTORY: u16 = 0x10;
+pub const ATTR_HIDDEN: u16 = 0x2;
+pub const ATTR_REPARSE_POINT: u16 = 0x400;
 // Only the in-memory Windows application catalog sets this marker.
-pub(crate) const ATTR_APPLICATION_ENTRY: u32 = 0x4000_0000;
-pub const ATTR_DELETED: u32 = 0x8000_0000;
+pub(crate) const ATTR_APPLICATION_ENTRY: u16 = 0x4000;
+pub const ATTR_DELETED: u16 = 0x8000;
+const ATTR_RAW_MASK: u16 = 0x3fff;
 const MAGIC: &[u8; 8] = b"WWSSIDX1";
 // Bump if the complete natural-name order or the encoding changes.
 const WAKE_NATURAL_ORDER_MAGIC: &[u8; 8] = b"JNAME003";
@@ -43,6 +44,37 @@ pub(crate) fn entry_size_u32(size: u64) -> u32 {
 
 pub(crate) fn entry_time_u32(seconds: u64) -> u32 {
     seconds.min(u32::MAX as u64) as u32
+}
+
+/// Packs the Windows attributes that the in-memory index actually consumes,
+/// plus the two internal markers, into the 16-bit Entry field. The index
+/// never exposes the dropped high bits; they are not interpreted anywhere.
+pub(crate) fn entry_attributes(raw: u32) -> u16 {
+    (raw as u16 & ATTR_RAW_MASK)
+        | if raw & 0x4000_0000 != 0 {
+            ATTR_APPLICATION_ENTRY
+        } else {
+            0
+        }
+        | if raw & 0x8000_0000 != 0 {
+            ATTR_DELETED
+        } else {
+            0
+        }
+}
+
+pub(crate) fn entry_attributes_u32(attributes: u16) -> u32 {
+    u32::from(attributes & ATTR_RAW_MASK)
+        | if attributes & ATTR_APPLICATION_ENTRY != 0 {
+            0x4000_0000
+        } else {
+            0
+        }
+        | if attributes & ATTR_DELETED != 0 {
+            0x8000_0000
+        } else {
+            0
+        }
 }
 
 fn wake_order_magic(sort: SortOrder) -> Result<&'static [u8; 8]> {
@@ -165,9 +197,7 @@ fn reserve_incremental_vec<T>(
 #[repr(C)]
 pub struct Entry {
     pub name_start: u32,
-    pub name_len: u32,
     pub parent: u32,
-    pub attributes: u32,
     // Sizes below u32::MAX are stored inline. Larger files use the sentinel
     // u32::MAX and the Index::big_sizes side table, preserving the file wire
     // format without keeping an 8-byte size for every entry in memory.
@@ -175,6 +205,8 @@ pub struct Entry {
     // Unix seconds; the previous u64 representation only ever carried
     // seconds and this covers dates through 2106.
     pub modified: u32,
+    pub name_len: u16,
+    pub attributes: u16,
 }
 
 impl Entry {
@@ -346,7 +378,7 @@ struct IncrementalState {
     // 目录路径仍只保存一份。哈希碰撞时检查原串并回退查找，不能误配。
     directory_lookup: Option<crate::directory_lookup::DirectoryLookup>,
     delta_lookup: HashMap<(u32, u64), Vec<usize>>,
-    original_names: HashMap<usize, (u32, u32)>,
+    original_names: HashMap<usize, (u32, u16)>,
     deleted_count: usize,
     // Bytes in the name pool after its last exact interning pass. Appends are
     // bounded across hibernations, so sparse changes need no full-table pass.
@@ -457,7 +489,7 @@ impl Index {
         for (name, target) in rows {
             entries.push(Entry {
                 name_start: u32::try_from(names.len())?,
-                name_len: u32::try_from(name.len())?,
+                name_len: u16::try_from(name.len())?,
                 parent: u32::try_from(targets.len())?,
                 attributes: ATTR_APPLICATION_ENTRY,
                 size: 0,
@@ -1051,7 +1083,7 @@ impl Index {
             .as_deref()
     }
 
-    fn append_name_prefix(&mut self, name: &str, attributes: u32) {
+    fn append_name_prefix(&mut self, name: &str, attributes: u16) {
         if let Some(cache) = self.name_prefixes.get_mut()
             && let Some(keys) = cache
         {
@@ -1353,7 +1385,7 @@ impl Index {
         &mut self,
         name: &str,
         parent: u32,
-        attributes: u32,
+        attributes: u16,
         size: u64,
         modified: u64,
     ) -> Result<()> {
@@ -1373,7 +1405,7 @@ impl Index {
         let id = self.entries.len();
         self.entries.push(Entry {
             name_start: self.names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: u16::try_from(name.len()).context("文件名超过容量上限")?,
             parent,
             attributes,
             size: entry_size_u32(size),
@@ -1648,7 +1680,7 @@ impl Index {
         &mut self,
         name: &str,
         parent: u32,
-        attributes: u32,
+        attributes: u16,
         size: u64,
         modified: u64,
     ) -> Result<()> {
@@ -1681,7 +1713,7 @@ impl Index {
                 .or_insert((entry.name_start, entry.name_len));
         }
         entry.name_start = self.names.len() as u32;
-        entry.name_len = name.len() as u32;
+        entry.name_len = u16::try_from(name.len()).context("文件名超过容量上限")?;
         self.names.push_str(name);
         if let Some(Some(keys)) = self.name_prefixes.get_mut() {
             keys[id] = crate::query::name_prefix_key(name, entry.attributes);
@@ -1970,6 +2002,7 @@ impl Index {
                     metadata_started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
                 let mut reason = "metadata_error";
                 if let Ok((actual_name, attributes, size, modified, _)) = &metadata {
+                    let attributes = entry_attributes(*attributes);
                     let semantic_flags = ATTR_DIRECTORY | ATTR_HIDDEN | ATTR_REPARSE_POINT;
                     reason = if attributes & ATTR_DIRECTORY == 0 {
                         "directory_type_changed"
@@ -1982,11 +2015,11 @@ impl Index {
                     } else {
                         let modified = entry_time_u32(*modified);
                         if (previous.attributes, self.entry_size(id), previous.modified)
-                            != (*attributes, *size, modified)
+                            != (attributes, *size, modified)
                         {
                             impact.mark_parent(previous.parent);
                         }
-                        self.entries[id].attributes = *attributes;
+                        self.entries[id].attributes = attributes;
                         self.set_entry_size(id, *size);
                         self.entries[id].modified = modified;
                         if previous.modified != modified {
@@ -2115,8 +2148,11 @@ impl Index {
                     self.invalidate_subtree(&display_path(&path)?, impact);
                     match metadata_fields(&path) {
                         Ok((attributes, _, _))
-                            if attributes & ATTR_DIRECTORY != 0
-                                && attributes & ATTR_REPARSE_POINT == 0 =>
+                            if {
+                                let attributes = entry_attributes(attributes);
+                                attributes & ATTR_DIRECTORY != 0
+                                    && attributes & ATTR_REPARSE_POINT == 0
+                            } =>
                         {
                             subtree_scan_started = refresh_trace_started();
                             subtree_scan_before =
@@ -2165,6 +2201,7 @@ impl Index {
                     lookup_started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
                 match metadata_fields_actual_name(&path) {
                     Ok((actual_name, attributes, size, modified, link_count)) => {
+                        let attributes = entry_attributes(attributes);
                         let path = path.with_file_name(&actual_name);
                         let name = actual_name.as_str();
                         if expand_hard_links && attributes & ATTR_DIRECTORY == 0 && link_count > 1 {
@@ -2378,24 +2415,37 @@ impl Index {
     pub fn compact(&mut self) {
         self.name_prefixes.take();
         self.name_grams.take();
+        let old_big_sizes = std::mem::take(&mut self.big_sizes);
         let mut names = String::with_capacity(
             self.names
                 .len()
                 .saturating_sub(self.incremental.deleted_count * 8),
         );
         let mut entries = Vec::with_capacity((self.stats.files + self.stats.folders) as usize);
-        for mut entry in self
+        let mut big_sizes = Vec::new();
+        for (old_id, mut entry) in self
             .entries
             .iter()
             .copied()
-            .filter(|entry| entry.attributes & ATTR_DELETED == 0)
+            .enumerate()
+            .filter(|(_, entry)| entry.attributes & ATTR_DELETED == 0)
         {
             let start = entry.name_start as usize;
             entry.name_start = names.len() as u32;
             names.push_str(&self.names[start..start + entry.name_len as usize]);
+            if entry.size == BIG_SIZE_SENTINEL {
+                let size = old_big_sizes
+                    .binary_search_by_key(&(old_id as u32), |&(key, _)| key)
+                    .ok()
+                    .map_or(u64::from(BIG_SIZE_SENTINEL), |position| {
+                        old_big_sizes[position].1
+                    });
+                big_sizes.push((entries.len() as u32, size));
+            }
             entries.push(entry);
         }
         self.entries = entries;
+        self.big_sizes = big_sizes;
         self.names = names;
         self.incremental.interned_name_bytes = None;
         self.sort_for_incremental();
@@ -2492,7 +2542,12 @@ impl Index {
                         actual_files += 1;
                     }
                 }
-                for value in [item.name_start, item.name_len, item.parent, item.attributes] {
+                for value in [
+                    item.name_start,
+                    u32::from(item.name_len),
+                    item.parent,
+                    entry_attributes_u32(item.attributes),
+                ] {
                     out.write_all(&value.to_le_bytes())?;
                 }
                 out.write_all(&self.entry_size(id).to_le_bytes())?;
@@ -3098,13 +3153,13 @@ fn metadata_fields_with_links_local(path: &Path) -> std::io::Result<(u32, u64, u
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let attributes = information.dwFileAttributes & !ATTR_DELETED;
+        let attributes = information.dwFileAttributes & !0x8000_0000;
         let size = ((information.nFileSizeHigh as u64) << 32) | information.nFileSizeLow as u64;
         let modified = ((information.ftLastWriteTime.dwHighDateTime as u64) << 32)
             | information.ftLastWriteTime.dwLowDateTime as u64;
         Ok((
             attributes,
-            if attributes & ATTR_DIRECTORY != 0 {
+            if attributes & u32::from(ATTR_DIRECTORY) != 0 {
                 0
             } else {
                 size
@@ -3392,6 +3447,7 @@ fn accept_directory_entry(
     stack: &mut Vec<u32>,
     impact: &mut ChangeImpact,
 ) -> Result<()> {
+    let attributes = entry_attributes(attributes);
     ensure!(
         !name.is_empty()
             && name != "."
@@ -3520,12 +3576,13 @@ fn scan_directory(
             Ok(name)
                 if name != "."
                     && name != ".."
-                    && (include_hidden || data.dwFileAttributes & ATTR_HIDDEN == 0) =>
+                    && (include_hidden
+                        || data.dwFileAttributes & u32::from(ATTR_HIDDEN) == 0) =>
             {
                 let ticks = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | data.ftLastWriteTime.dwLowDateTime as u64;
                 let modified = (ticks / 10_000_000).saturating_sub(11_644_473_600);
-                let size = if data.dwFileAttributes & ATTR_DIRECTORY != 0 {
+                let size = if data.dwFileAttributes & u32::from(ATTR_DIRECTORY) != 0 {
                     0
                 } else {
                     ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64
@@ -3787,9 +3844,14 @@ fn read_wire_entries<R: Read>(
                 u64::from_le_bytes(record[24..32].try_into().expect("固定8字节字段"));
             let item = Entry {
                 name_start: u32::from_le_bytes(record[0..4].try_into().expect("固定4字节字段")),
-                name_len: u32::from_le_bytes(record[4..8].try_into().expect("固定4字节字段")),
+                name_len: u16::try_from(u32::from_le_bytes(
+                    record[4..8].try_into().expect("固定4字节字段"),
+                ))
+                .context("索引文件名长度超过容量上限")?,
                 parent: u32::from_le_bytes(record[8..12].try_into().expect("固定4字节字段")),
-                attributes: u32::from_le_bytes(record[12..16].try_into().expect("固定4字节字段")),
+                attributes: entry_attributes(u32::from_le_bytes(
+                    record[12..16].try_into().expect("固定4字节字段"),
+                )),
                 size: entry_size_u32(size),
                 modified: entry_time_u32(modified),
             };
@@ -3921,8 +3983,15 @@ mod tests {
                 (id as u32).wrapping_mul(17),
                 (id as u32 % 31) + 1,
                 u32::MAX - id as u32,
-                (if id % 2 == 0 { ATTR_DIRECTORY } else { 0 })
-                    | (if id % 3 == 0 { ATTR_DELETED } else { 0 }),
+                (if id % 2 == 0 {
+                    u32::from(ATTR_DIRECTORY)
+                } else {
+                    0
+                }) | (if id % 3 == 0 {
+                    entry_attributes_u32(ATTR_DELETED)
+                } else {
+                    0
+                }),
             ];
             for field in fields {
                 wire.extend_from_slice(&field.to_le_bytes());
@@ -3936,9 +4005,9 @@ mod tests {
     fn chunk_entry_fields(entry: &Entry) -> (u32, u32, u32, u32, u32, u32) {
         (
             entry.name_start,
-            entry.name_len,
+            u32::from(entry.name_len),
             entry.parent,
-            entry.attributes,
+            entry_attributes_u32(entry.attributes),
             entry.size,
             entry.modified,
         )
@@ -4323,7 +4392,7 @@ mod tests {
 
     #[test]
     fn unicode_metadata_empty_directory_and_round_trip() {
-        assert_eq!(std::mem::size_of::<Entry>(), 24);
+        assert_eq!(std::mem::size_of::<Entry>(), 20);
         let fixture = Fixture::new();
         fs::write(fixture.0.join("中文报告.txt"), b"1234567").unwrap();
         fs::create_dir(fixture.0.join("空目录")).unwrap();
@@ -4518,7 +4587,7 @@ mod tests {
                 names.push_str(&format!("第{i}{extension}"));
                 Entry {
                     name_start: start as u32,
-                    name_len: (names.len() - start) as u32,
+                    name_len: (names.len() - start) as u16,
                     parent: 0,
                     attributes: if group == 3 { ATTR_DIRECTORY } else { 0 },
                     size: 0,
@@ -5030,7 +5099,7 @@ mod tests {
             let name = format!("alpha-config-{id:05}.txt");
             entries.push(Entry {
                 name_start: names.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: id % 2,
                 attributes: 0,
                 size: id,
@@ -5125,7 +5194,7 @@ mod tests {
         let other = Index::from_parts(
             vec![Entry {
                 name_start: 0,
-                name_len: other_name.len() as u32,
+                name_len: other_name.len() as u16,
                 parent: 0,
                 attributes: 0,
                 size: 5,
@@ -5591,7 +5660,7 @@ mod tests {
             initial.push(&name, parent, 0, 0, 0).unwrap();
             standard_entries.push(Entry {
                 name_start: standard_names.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent,
                 attributes: 0,
                 size: 0,
@@ -5615,7 +5684,7 @@ mod tests {
             let name = format!("entry-{number:08}-unchanged-payload.txt");
             entries.push(Entry {
                 name_start: names.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes: 0,
                 size: 1,
@@ -5715,7 +5784,7 @@ mod tests {
             let name = format!("old-{number:06}.txt");
             entries.push(Entry {
                 name_start: names.len() as u32,
-                name_len: name.len() as u32,
+                name_len: name.len() as u16,
                 parent: 0,
                 attributes: 0,
                 size: 0,
@@ -6089,5 +6158,65 @@ mod tests {
         let result = crate::query::search(&loaded, "size:>4gb", &options, 10).unwrap();
         assert_eq!(result.total, 1);
         assert_eq!(result.ids.as_slice(), &[big_id as u32]);
+    }
+
+    #[test]
+    fn compact_remaps_large_sizes_and_drops_deleted_tombstones() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut index = Index::empty();
+        let parent = index
+            .add_directory(r"C:\compact".to_owned(), &mut ChangeImpact::Unknown)
+            .unwrap();
+        let big_a = u64::from(u32::MAX) + 101;
+        let big_deleted = u64::from(u32::MAX) + 202;
+        let big_b = u64::from(u32::MAX) + 303;
+        index
+            .push("aaa-small.txt", parent, 0, 11, 1_700_000_001)
+            .unwrap();
+        index
+            .push("bbb-bigA.bin", parent, 0, big_a, 1_700_000_002)
+            .unwrap();
+        index
+            .push("ccc-small.txt", parent, 0, 13, 1_700_000_003)
+            .unwrap();
+        index
+            .push("ddd-deleted-big.bin", parent, 0, big_deleted, 1_700_000_004)
+            .unwrap();
+        index
+            .push("eee-bigB.bin", parent, 0, big_b, 1_700_000_005)
+            .unwrap();
+        index.entries[3].attributes |= ATTR_DELETED;
+        index.incremental.deleted_count = 1;
+        index.stats.files = 4;
+
+        index.compact();
+
+        assert_eq!(index.entries.len(), 4);
+        assert!(
+            (0..index.entries.len()).all(|id| index.entries[id].attributes & ATTR_DELETED == 0)
+        );
+        let sizes: Vec<(String, u64)> = (0..index.entries.len())
+            .map(|id| (index.name(id).to_owned(), index.entry_size(id)))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                ("aaa-small.txt".to_owned(), 11),
+                ("bbb-bigA.bin".to_owned(), big_a),
+                ("ccc-small.txt".to_owned(), 13),
+                ("eee-bigB.bin".to_owned(), big_b),
+            ]
+        );
+        assert_eq!(index.entries[1].size, BIG_SIZE_SENTINEL);
+        assert_eq!(index.entries[3].size, BIG_SIZE_SENTINEL);
+
+        let path = directory.path().join("compact.db");
+        index.save(&path).unwrap();
+        let loaded = Index::load(&path).unwrap();
+        assert_eq!(loaded.entry_size(1), big_a);
+        assert_eq!(loaded.entry_size(3), big_b);
+        let options = crate::query::SearchOptions::default();
+        let result = crate::query::search(&loaded, "size:>4gb", &options, 10).unwrap();
+        assert_eq!(result.total, 2);
     }
 }
