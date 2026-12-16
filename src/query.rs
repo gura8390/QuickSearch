@@ -16,6 +16,8 @@ const DIRECTORY: u16 = 0x10;
 const DELETED: u16 = 0x8000;
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEPTH: usize = 64;
+const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const CONTENT_ONLY_ENTRY_LIMIT: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SortOrder {
@@ -124,6 +126,7 @@ enum Term {
     IsDirectory(bool),
     Size(NumberRange),
     Modified(NumberRange),
+    Content(Matcher),
     ParentMatches(Vec<bool>),
     PreparedPath { parents: Vec<u8>, name: Matcher },
 }
@@ -582,6 +585,15 @@ fn parse_term_depth(
                 )));
             }
             "size" => return Ok(Expr::Term(Term::Size(parse_size_range(value)?))),
+            "content" | "内容" | "正文" => {
+                if value.is_empty() {
+                    bail!("{field}: 后需要文件内容关键词，例如 content:预算。");
+                }
+                return Ok(Expr::Term(Term::Content(Matcher::wildcard(
+                    value,
+                    options.case_sensitive,
+                )?)));
+            }
             "dm" | "date-modified" | "datemodified" => {
                 return Ok(Expr::Term(Term::Modified(parse_date_range(value)?)));
             }
@@ -606,7 +618,7 @@ fn parse_term_depth(
                 let drive = field.len() == 1 && field.as_bytes()[0].is_ascii_alphabetic();
                 if !drive {
                     bail!(
-                        "尚不支持搜索语法“{field}:”。可用 ext:、file:、folder:、path:、parent:、size:、dm:、regex:。"
+                        "尚不支持搜索语法“{field}:”。可用 content:、ext:、file:、folder:、path:、parent:、size:、dm:、regex:。"
                     );
                 }
             }
@@ -982,9 +994,16 @@ impl Candidate<'_> {
     fn matches(&mut self, expression: &Expr, phonetic_scratch: &mut PhoneticScratch) -> bool {
         match expression {
             Expr::All => true,
-            Expr::And(items) => items
-                .iter()
-                .all(|item| self.matches(item, phonetic_scratch)),
+            Expr::And(items) => {
+                items
+                    .iter()
+                    .filter(|item| !contains_content(item))
+                    .all(|item| self.matches(item, phonetic_scratch))
+                    && items
+                        .iter()
+                        .filter(|item| contains_content(item))
+                        .all(|item| self.matches(item, phonetic_scratch))
+            }
             Expr::Or(items) => items
                 .iter()
                 .any(|item| self.matches(item, phonetic_scratch)),
@@ -1021,9 +1040,16 @@ impl Candidate<'_> {
                     self.index.entries[self.id].attributes & DIRECTORY == 0
             && range.matches(self.index.entry_size(self.id))
                 }
-        Term::Modified(range) => {
-            range.matches(u64::from(self.index.entries[self.id].modified))
-        }
+                Term::Modified(range) => {
+                    range.matches(u64::from(self.index.entries[self.id].modified))
+                }
+                Term::Content(matcher) => {
+                    if self.index.entries[self.id].attributes & DIRECTORY != 0 {
+                        false
+                    } else {
+                        content_matches(self.path(), matcher)
+                    }
+                }
                 Term::ParentMatches(parents) => {
                     parents[self.index.entries[self.id].parent as usize]
                 }
@@ -1039,6 +1065,83 @@ impl Candidate<'_> {
             },
         }
     }
+}
+
+fn contains_content(expression: &Expr) -> bool {
+    match expression {
+        Expr::Term(Term::Content(_)) => true,
+        Expr::And(items) | Expr::Or(items) => items.iter().any(contains_content),
+        Expr::Not(inner) => contains_content(inner),
+        Expr::All | Expr::Term(_) => false,
+    }
+}
+
+fn has_selective_content_prefilter(expression: &Expr) -> bool {
+    let Expr::And(items) = expression else {
+        return false;
+    };
+    items.iter().any(contains_content)
+        && items.iter().any(|item| match item {
+            Expr::Term(Term::Text(
+                Target::Name | Target::FullPath,
+                Matcher::Literal { text, .. },
+            )) => text.len() >= 3,
+            Expr::Term(Term::Text(Target::Parent, Matcher::Literal { .. })) => true,
+            Expr::And(inner) => inner.iter().any(|item| match item {
+                Expr::Term(Term::Text(
+                    Target::Name | Target::FullPath,
+                    Matcher::Literal { text, .. },
+                )) => text.len() >= 3,
+                Expr::Term(Term::Text(Target::Parent, Matcher::Literal { .. })) => true,
+                _ => false,
+            }),
+            _ => false,
+        })
+}
+
+fn validate_content_scope(index: &Index, expression: &Expr) -> Result<()> {
+    if contains_content(expression)
+        && !has_selective_content_prefilter(expression)
+        && index.entries.len() > CONTENT_ONLY_ENTRY_LIMIT
+    {
+        bail!(
+            "内容搜索范围过大（{} 条）；请同时提供至少 3 个字符的文件名或路径关键词，例如 “report content:预算”。",
+            index.entries.len()
+        );
+    }
+    Ok(())
+}
+
+fn decode_content(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return String::from_utf16(&units).ok();
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return String::from_utf16(&units).ok();
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+fn content_matches(path: &str, matcher: &Matcher) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CONTENT_FILE_BYTES {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    decode_content(&bytes).is_some_and(|text| matcher.matches(&text))
 }
 
 fn insensitive_cmp(left: &str, right: &str) -> Ordering {
@@ -1441,6 +1544,7 @@ fn search_reference_parsed(
     limit: usize,
     started: Instant,
 ) -> Result<SearchResult> {
+    validate_content_scope(index, &expression)?;
     // Parent-only conditions depend on the shared directory, not every child.
     // Limit these per-query tables to 16 MiB; oversized expressions safely use
     // the original matcher instead. Regex and wildcard path terms stay general.
@@ -1551,6 +1655,7 @@ pub fn search_with_exe_scope(
     let expression = parse_expression(index, text, options)?;
     let mut options = options.clone();
     let expression = with_exe_scope(expression, &mut options, scope);
+    validate_content_scope(index, &expression)?;
     let parent = required_parent(&expression);
     let refresh_scope = if has_modified_predicate(&expression) {
         SearchRefreshScope::Dynamic
@@ -1607,6 +1712,7 @@ pub fn refresh_changes_affect_query(
     let expression = parse_expression(&snapshots.before, text, options)?;
     let mut options = options.clone();
     let expression = with_exe_scope(expression, &mut options, scope);
+    validate_content_scope(&snapshots.before, &expression)?;
     if has_modified_predicate(&expression) {
         return Ok(true);
     }
@@ -4417,7 +4523,7 @@ mod tests {
             "!",
             "\"foo",
             "ext:",
-            "content:test",
+            "content:",
             "size:no",
             "size:1..0",
             "dm:2026-02-30",
@@ -4680,6 +4786,28 @@ mod tests {
                     assert_eq!(found, expected, "{text}: {}", index.full_path(id).display());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn content_scope_requires_selective_filename_or_path_prefilter() {
+        let index = Index::empty();
+        let options = SearchOptions::default();
+        for text in ["content:预算", "ext:txt content:预算", "a OR content:预算"] {
+            let expression = parse_expression(&index, text, &options).unwrap();
+            assert!(contains_content(&expression), "{text}");
+            assert!(!has_selective_content_prefilter(&expression), "{text}");
+        }
+        for text in [
+            "report content:预算",
+            "path:QuickSearch content:README",
+            "ext:txt report content:预算",
+        ] {
+            let expression = parse_expression(&index, text, &options).unwrap();
+            assert!(
+                has_selective_content_prefilter(&expression),
+                "{text}"
+            );
         }
     }
 }

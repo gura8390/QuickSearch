@@ -140,7 +140,7 @@ fn actual_sizes_dates_regex_and_unknown_syntax() {
         2
     );
     for query in [
-        "content:secret",
+        "content:",
         "ext:",
         "size:abc",
         "regex:[",
