@@ -765,6 +765,27 @@ impl Host {
             }
         }
     }
+
+    unsafe fn hide_to_tray(&mut self) {
+        if self.exiting || self.hibernating {
+            return;
+        }
+        if let Some(worker) = &self.worker
+            && !worker.hwnd.is_null()
+        {
+            unsafe {
+                PostMessageW(worker.hwnd, WORKER_CONTROL, 7, 0);
+            }
+            self.sleep_was_hidden = true;
+            self.set_phase("asleep-tray", "已通过 MCP 隐藏到托盘");
+        } else {
+            self.sleep_was_hidden = true;
+            self.set_phase("asleep-tray", "托盘中没有活动窗口");
+            unsafe {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
     unsafe fn tick(&mut self) {
         if self.exiting
             && self
@@ -959,7 +980,12 @@ impl Host {
                     || cfg.excluded != self.config.excluded
                     || cfg.include_hidden != self.config.include_hidden
                     || cfg.watch_changes != self.config.watch_changes;
-                if changed {
+                let worker_present = self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.hwnd.is_null());
+                self.config = cfg;
+                if changed && worker_present {
                     self.restarting = true;
                     self.hibernating = false;
                     if let Some(w) = &self.worker {
@@ -969,7 +995,11 @@ impl Host {
                     }
                     self.set_phase("starting", "索引范围或监测设置已更改，重新建立恢复边界");
                 } else {
-                    self.config = cfg;
+                    if let Some(w) = &self.worker {
+                        unsafe {
+                            PostMessageW(w.hwnd, WORKER_CONTROL, 6, 0);
+                        }
+                    }
                     self.write_runtime();
                 }
             }
@@ -1039,23 +1069,45 @@ unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
         command as u32
     }
 }
+fn directory_identity(dir: &Path) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    dir.to_string_lossy()
+        .trim_start_matches("\\\\?\\")
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_lowercase()
+        .hash(&mut hash);
+    hash.finish()
+}
+
+/// Return the hidden wake-host window for exactly this data directory.
+pub fn find_host_window(dir: &Path) -> Option<isize> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let class: Vec<u16> = format!(
+        "QuickSearch.Preview.Host.{:016x}",
+        directory_identity(&dir)
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
+    (!hwnd.is_null()).then_some(hwnd as isize)
+}
+
 pub fn run(dir: PathBuf) -> Result<()> {
     let dir = dir.canonicalize().context("无法规范极搜配置目录")?;
     unsafe {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        dir.to_string_lossy()
-            .trim_start_matches("\\\\?\\")
-            .trim_end_matches(['\\', '/'])
-            .replace('/', "\\")
-            .to_lowercase()
-            .hash(&mut hash);
-        let identity = hash.finish();
+        let identity = directory_identity(&dir);
         let class = format!("QuickSearch.Preview.Host.{identity:016x}");
         let args: Vec<_> = std::env::args().collect();
         let intent = if args.iter().any(|a| a == "--quit") {
             3
         } else if args.iter().any(|a| a == "--settings") {
             2
+        } else if args.iter().any(|a| a == "--hide") {
+            5
+        } else if args.iter().any(|a| a == "--reload") {
+            4
         } else if args.iter().any(|a| a == "--tray") {
             0
         } else {
@@ -1089,7 +1141,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
             bail!("极搜正在启动，请稍后重试");
         }
-        if intent == 3 {
+        if matches!(intent, 3..=5) {
             return Ok(());
         }
         // The normal edition uses this same profile lease. Explicitly sharing
@@ -1415,6 +1467,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     0 => {}
                     2 => host.wake(true),
                     3 => host.request_exit(),
+                    4 => host.reload_config(),
+                    5 => host.hide_to_tray(),
                     _ => host.wake(false),
                 }
                 0

@@ -4907,6 +4907,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         app.defer_search();
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
+                    6 => match AppConfig::load(&app.config_dir) {
+                        Ok(config) => {
+                            app.config = config;
+                            app.settings_autostart_initial = autostart_enabled();
+                            if !app.settings.is_null() {
+                                app.close_settings();
+                            }
+                            app.defer_search();
+                            app.notice("设置已从外部更新。".into());
+                        }
+                        Err(error) => {
+                            app.notice(format!("无法读取外部更新后的设置：{error:#}"));
+                        }
+                    },
+                    7 => app.act(HIDE),
                     _ => app.show(),
                 }
                 0

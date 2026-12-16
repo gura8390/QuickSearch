@@ -5,6 +5,7 @@ mod bench_server;
 mod header_accessibility;
 mod index_diagnostics;
 mod main_style;
+mod mcp_server;
 mod presentation;
 mod result_accessibility;
 mod result_icons;
@@ -38,6 +39,7 @@ fn main() {
                     | "--query"
                     | "--metadata-broker"
                     | "--preview-worker"
+                    | "--mcp"
             )
         }) {
             #[cfg(windows)]
@@ -68,6 +70,13 @@ fn dispatch() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(config::default_data_dir);
     std::fs::create_dir_all(&data_dir).context("无法创建数据目录")?;
+    if args.iter().any(|value| value == "--mcp") {
+        return mcp_server::run(
+            data_dir.clone(),
+            value("--mcp-port"),
+            value("--mcp-idle-seconds"),
+        );
+    }
     if args.iter().any(|value| value == "--metadata-broker") {
         let pipe = value("--broker-pipe").context("缺少元数据辅助管道")?;
         let owner_pid = value("--owner-pid")
