@@ -83,6 +83,7 @@
 - **正式版分支**：`main`，当前正式发布版本 `1.14.0-p5`（Tag：`v1.14.0-p5`）。
 - **技术分支**：`clear-1.1.5`（澄明原生工具风 Rust + `egui` 界面重构技术分支，含已知缺陷说明）。
 - 使用 `scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build` 构建；Windows SDK 和 MSVC 配置沿用本地现有脚本。
+- 发布打包使用 `scripts/package-release.ps1`，生成 `.build\package\极搜-<版本>-windows-x64.zip` 与 SHA256 校验文件。
 - 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`；隔离索引的查询延迟、内存与 CPU 实测使用 `scripts/benchmark-query-memory.py`（结果口径见 `BENCHMARK.md` 第 7 节）。实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
 
 本版没有用清空工作集来冒充释放私有提交，也没有直接将旧变长数据库强转为内存映射结构。内存映射的取舍见架构研究文档；本次主机制是退出整个搜索进程，释放其索引、缓存、线程及分配器资源。
