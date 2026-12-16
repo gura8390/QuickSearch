@@ -1,0 +1,1572 @@
+{
+  "exe": "D:\\codex\\01-桌面工具\\QuickSearch\\.build\\release\\QuickSearch.exe",
+  "data_dir": "D:\\codex\\_tasks\\QuickSearch\\perf-20261217\\data-v2",
+  "index_bytes": 130715411,
+  "rounds": 20,
+  "limit": 100,
+  "queries": [
+    "report",
+    "测试报告",
+    "csbg",
+    "ceuibcgc",
+    "path:documents",
+    "report 2026",
+    "report | invoice",
+    "a",
+    "zzzz_nonexistent_benchmark_token_99999"
+  ],
+  "idle_seconds": 1,
+  "tools": [
+    "search_files",
+    "get_status",
+    "get_settings",
+    "update_settings",
+    "show_window",
+    "open_settings",
+    "hide_to_tray",
+    "exit_app"
+  ],
+  "server_info": {
+    "name": "极搜",
+    "version": "1.14.0-p5"
+  },
+  "warmup_search": {
+    "elapsed_ms": 22.290399999999998,
+    "limit": 1,
+    "paths": [
+      "C:\\Windows\\WinSxS\\FileMaps\\$$_livekernelreports_13126bbee8c1252a.cdf-ms"
+    ],
+    "phonetic": false,
+    "query": "report",
+    "returned": 1,
+    "total": 2599
+  },
+  "warmup_search_ms": 385.4466000011598,
+  "startup_memory": {
+    "working_set": 9928704,
+    "peak_working_set": 9928704,
+    "private_bytes": 1904640,
+    "threads": 6,
+    "handles": 133,
+    "cpu_seconds": 0.015625
+  },
+  "after_warmup_memory": {
+    "working_set": 154316800,
+    "peak_working_set": 311009280,
+    "private_bytes": 146350080,
+    "threads": 14,
+    "handles": 134,
+    "cpu_seconds": 0.515625
+  },
+  "loaded_memory": {
+    "working_set": 155648000,
+    "peak_working_set": 311009280,
+    "private_bytes": 147279872,
+    "threads": 14,
+    "handles": 134,
+    "cpu_seconds": 15.328125
+  },
+  "released_memory": {
+    "working_set": 13111296,
+    "peak_working_set": 311009280,
+    "private_bytes": 3665920,
+    "threads": 14,
+    "handles": 134,
+    "cpu_seconds": 15.34375
+  },
+  "loaded_after_search": true,
+  "loaded_after_release": false,
+  "loaded_entries": 2790195,
+  "search_count": 180,
+  "wall_seconds": 5.174781300000177,
+  "qps": 34.78407870106392,
+  "latency": {
+    "report": {
+      "p50_ms": 12.70690000092145,
+      "p95_ms": 18.134599999029888,
+      "samples": 20
+    },
+    "测试报告": {
+      "p50_ms": 18.38654999846767,
+      "p95_ms": 36.47849999833852,
+      "samples": 20
+    },
+    "csbg": {
+      "p50_ms": 23.869100001320476,
+      "p95_ms": 31.52879999834113,
+      "samples": 20
+    },
+    "ceuibcgc": {
+      "p50_ms": 25.337349999972503,
+      "p95_ms": 29.8971000011079,
+      "samples": 20
+    },
+    "path:documents": {
+      "p50_ms": 53.9285499980906,
+      "p95_ms": 76.50230000217562,
+      "samples": 20
+    },
+    "report 2026": {
+      "p50_ms": 24.421300000540214,
+      "p95_ms": 42.2102000011364,
+      "samples": 20
+    },
+    "report | invoice": {
+      "p50_ms": 41.12450000138779,
+      "p95_ms": 51.947399999335175,
+      "samples": 20
+    },
+    "a": {
+      "p50_ms": 38.1060499985324,
+      "p95_ms": 48.00240000258782,
+      "samples": 20
+    },
+    "zzzz_nonexistent_benchmark_token_99999": {
+      "p50_ms": 20.17140000134532,
+      "p95_ms": 29.23490000102902,
+      "samples": 20
+    }
+  },
+  "samples": [
+    {
+      "round": 0,
+      "query": "report",
+      "wall_ms": 5.370200000470504,
+      "engine_ms": 4.231000000000001,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 0,
+      "query": "测试报告",
+      "wall_ms": 17.914500000188127,
+      "engine_ms": 6.7158,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 0,
+      "query": "csbg",
+      "wall_ms": 29.333200000110082,
+      "engine_ms": 5.9033,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 0,
+      "query": "ceuibcgc",
+      "wall_ms": 28.30760000142618,
+      "engine_ms": 3.7377000000000002,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 0,
+      "query": "path:documents",
+      "wall_ms": 45.82250000021304,
+      "engine_ms": 33.608,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 0,
+      "query": "report 2026",
+      "wall_ms": 24.407299999438692,
+      "engine_ms": 12.3159,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 0,
+      "query": "report | invoice",
+      "wall_ms": 40.432800000417046,
+      "engine_ms": 21.4455,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 0,
+      "query": "a",
+      "wall_ms": 38.11099999802536,
+      "engine_ms": 13.5867,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 0,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 19.666399999550777,
+      "engine_ms": 2.9979999999999998,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 1,
+      "query": "report",
+      "wall_ms": 17.302100000961218,
+      "engine_ms": 4.3174,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 1,
+      "query": "测试报告",
+      "wall_ms": 17.62629999939236,
+      "engine_ms": 6.9683,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 1,
+      "query": "csbg",
+      "wall_ms": 6.264700001338497,
+      "engine_ms": 5.5634999999999994,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 1,
+      "query": "ceuibcgc",
+      "wall_ms": 22.903799999767216,
+      "engine_ms": 4.777799999999999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 1,
+      "query": "path:documents",
+      "wall_ms": 43.883199999982025,
+      "engine_ms": 33.1518,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 1,
+      "query": "report 2026",
+      "wall_ms": 23.969000001670793,
+      "engine_ms": 11.843,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 1,
+      "query": "report | invoice",
+      "wall_ms": 41.17480000059004,
+      "engine_ms": 21.003600000000002,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 1,
+      "query": "a",
+      "wall_ms": 40.02709999986109,
+      "engine_ms": 13.9797,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 1,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 19.930800001020543,
+      "engine_ms": 3.5612,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 2,
+      "query": "report",
+      "wall_ms": 4.506100001890445,
+      "engine_ms": 3.5601000000000003,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 2,
+      "query": "测试报告",
+      "wall_ms": 29.60499999971944,
+      "engine_ms": 6.6797,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 2,
+      "query": "csbg",
+      "wall_ms": 31.379000000015367,
+      "engine_ms": 7.2217,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 2,
+      "query": "ceuibcgc",
+      "wall_ms": 27.77090000017779,
+      "engine_ms": 3.5439,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 2,
+      "query": "path:documents",
+      "wall_ms": 45.40880000058678,
+      "engine_ms": 33.615199999999994,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 2,
+      "query": "report 2026",
+      "wall_ms": 24.92980000170064,
+      "engine_ms": 11.6685,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 2,
+      "query": "report | invoice",
+      "wall_ms": 40.22919999988517,
+      "engine_ms": 20.363699999999998,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 2,
+      "query": "a",
+      "wall_ms": 24.9909000012849,
+      "engine_ms": 13.9623,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 2,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 19.9968999986595,
+      "engine_ms": 2.6975,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 3,
+      "query": "report",
+      "wall_ms": 17.52940000005765,
+      "engine_ms": 4.4083000000000006,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 3,
+      "query": "测试报告",
+      "wall_ms": 17.085299998143455,
+      "engine_ms": 6.688000000000001,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 3,
+      "query": "csbg",
+      "wall_ms": 29.931900000519818,
+      "engine_ms": 6.3292,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 3,
+      "query": "ceuibcgc",
+      "wall_ms": 28.812099997594487,
+      "engine_ms": 3.4392,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 3,
+      "query": "path:documents",
+      "wall_ms": 47.466899999562884,
+      "engine_ms": 34.3665,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 3,
+      "query": "report 2026",
+      "wall_ms": 24.132899998221546,
+      "engine_ms": 11.557,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 3,
+      "query": "report | invoice",
+      "wall_ms": 41.65949999878649,
+      "engine_ms": 22.5376,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 3,
+      "query": "a",
+      "wall_ms": 38.58060000129626,
+      "engine_ms": 14.0908,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 3,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 20.135800001298776,
+      "engine_ms": 3.2382,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 4,
+      "query": "report",
+      "wall_ms": 16.744599997764453,
+      "engine_ms": 4.0299000000000005,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 4,
+      "query": "测试报告",
+      "wall_ms": 18.22069999980158,
+      "engine_ms": 7.0618,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 4,
+      "query": "csbg",
+      "wall_ms": 30.586500000936212,
+      "engine_ms": 6.5591,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 4,
+      "query": "ceuibcgc",
+      "wall_ms": 29.8971000011079,
+      "engine_ms": 3.7307,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 4,
+      "query": "path:documents",
+      "wall_ms": 46.080399999482324,
+      "engine_ms": 34.3113,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 4,
+      "query": "report 2026",
+      "wall_ms": 24.282599999423837,
+      "engine_ms": 12.6111,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 4,
+      "query": "report | invoice",
+      "wall_ms": 39.92600000128732,
+      "engine_ms": 21.3914,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 4,
+      "query": "a",
+      "wall_ms": 38.101099999039434,
+      "engine_ms": 13.8533,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 4,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 19.386700001632562,
+      "engine_ms": 2.9404000000000003,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 5,
+      "query": "report",
+      "wall_ms": 16.80839999971795,
+      "engine_ms": 3.8947000000000003,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 5,
+      "query": "测试报告",
+      "wall_ms": 18.55239999713376,
+      "engine_ms": 7.3914,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 5,
+      "query": "csbg",
+      "wall_ms": 27.766700000938727,
+      "engine_ms": 5.6055,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 5,
+      "query": "ceuibcgc",
+      "wall_ms": 28.98269999786862,
+      "engine_ms": 3.5472,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 5,
+      "query": "path:documents",
+      "wall_ms": 46.62629999802448,
+      "engine_ms": 33.650600000000004,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 5,
+      "query": "report 2026",
+      "wall_ms": 24.172199999156874,
+      "engine_ms": 11.7181,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 5,
+      "query": "report | invoice",
+      "wall_ms": 22.769399998651352,
+      "engine_ms": 21.7734,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 5,
+      "query": "a",
+      "wall_ms": 27.73669999805861,
+      "engine_ms": 14.5192,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 5,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 18.46049999949173,
+      "engine_ms": 2.4295,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 6,
+      "query": "report",
+      "wall_ms": 17.097399999329355,
+      "engine_ms": 4.0651,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 6,
+      "query": "测试报告",
+      "wall_ms": 17.61619999888353,
+      "engine_ms": 6.4243,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 6,
+      "query": "csbg",
+      "wall_ms": 31.52879999834113,
+      "engine_ms": 6.9274000000000004,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 6,
+      "query": "ceuibcgc",
+      "wall_ms": 28.657599999860395,
+      "engine_ms": 3.8525,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 6,
+      "query": "path:documents",
+      "wall_ms": 45.277000001078704,
+      "engine_ms": 33.654999999999994,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 6,
+      "query": "report 2026",
+      "wall_ms": 24.435300001641735,
+      "engine_ms": 11.267299999999999,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 6,
+      "query": "report | invoice",
+      "wall_ms": 41.074200002185535,
+      "engine_ms": 20.7801,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 6,
+      "query": "a",
+      "wall_ms": 41.38310000053025,
+      "engine_ms": 15.019,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 6,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 17.731399999320274,
+      "engine_ms": 2.7523999999999997,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 7,
+      "query": "report",
+      "wall_ms": 18.134599999029888,
+      "engine_ms": 5.2438,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 7,
+      "query": "测试报告",
+      "wall_ms": 32.080799999675946,
+      "engine_ms": 6.4439,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 7,
+      "query": "csbg",
+      "wall_ms": 30.019900001207134,
+      "engine_ms": 5.681699999999999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 7,
+      "query": "ceuibcgc",
+      "wall_ms": 28.960100000404054,
+      "engine_ms": 3.9524,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 7,
+      "query": "path:documents",
+      "wall_ms": 45.286900000064634,
+      "engine_ms": 32.360800000000005,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 7,
+      "query": "report 2026",
+      "wall_ms": 26.98229999805335,
+      "engine_ms": 11.8409,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 7,
+      "query": "report | invoice",
+      "wall_ms": 41.27639999933308,
+      "engine_ms": 21.3083,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 7,
+      "query": "a",
+      "wall_ms": 39.5779999998922,
+      "engine_ms": 13.789900000000001,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 7,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 20.20700000139186,
+      "engine_ms": 2.8999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 8,
+      "query": "report",
+      "wall_ms": 16.07950000106939,
+      "engine_ms": 3.8479,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 8,
+      "query": "测试报告",
+      "wall_ms": 18.847199997253483,
+      "engine_ms": 6.9973,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 8,
+      "query": "csbg",
+      "wall_ms": 29.322900001716334,
+      "engine_ms": 5.3429,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 8,
+      "query": "ceuibcgc",
+      "wall_ms": 28.243000000657048,
+      "engine_ms": 3.6789,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 8,
+      "query": "path:documents",
+      "wall_ms": 45.06700000274577,
+      "engine_ms": 32.522099999999995,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 8,
+      "query": "report 2026",
+      "wall_ms": 30.97650000199792,
+      "engine_ms": 16.758100000000002,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 8,
+      "query": "report | invoice",
+      "wall_ms": 47.94219999894267,
+      "engine_ms": 32.812099999999994,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 8,
+      "query": "a",
+      "wall_ms": 36.54849999657017,
+      "engine_ms": 21.463800000000003,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 8,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 27.59870000227238,
+      "engine_ms": 4.3898,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 9,
+      "query": "report",
+      "wall_ms": 17.682300000160467,
+      "engine_ms": 6.3655,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 9,
+      "query": "测试报告",
+      "wall_ms": 36.47849999833852,
+      "engine_ms": 11.9134,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 9,
+      "query": "csbg",
+      "wall_ms": 9.575799998856382,
+      "engine_ms": 8.3628,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 9,
+      "query": "ceuibcgc",
+      "wall_ms": 6.258499997784384,
+      "engine_ms": 5.1213999999999995,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 9,
+      "query": "path:documents",
+      "wall_ms": 57.38930000006803,
+      "engine_ms": 55.7237,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 9,
+      "query": "report 2026",
+      "wall_ms": 19.08009999897331,
+      "engine_ms": 17.9573,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 9,
+      "query": "report | invoice",
+      "wall_ms": 51.91329999797745,
+      "engine_ms": 31.0857,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 9,
+      "query": "a",
+      "wall_ms": 23.72779999859631,
+      "engine_ms": 22.259600000000002,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 9,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 26.600900000630645,
+      "engine_ms": 3.7216,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 10,
+      "query": "report",
+      "wall_ms": 7.549400001153117,
+      "engine_ms": 6.0485,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 10,
+      "query": "测试报告",
+      "wall_ms": 31.050400000822265,
+      "engine_ms": 12.1324,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 10,
+      "query": "csbg",
+      "wall_ms": 10.182599999097874,
+      "engine_ms": 9.0533,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 10,
+      "query": "ceuibcgc",
+      "wall_ms": 30.20470000046771,
+      "engine_ms": 5.4406,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 10,
+      "query": "path:documents",
+      "wall_ms": 81.30579999851761,
+      "engine_ms": 55.3165,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 10,
+      "query": "report 2026",
+      "wall_ms": 40.35149999981513,
+      "engine_ms": 18.3027,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 10,
+      "query": "report | invoice",
+      "wall_ms": 46.48739999902318,
+      "engine_ms": 33.5961,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 10,
+      "query": "a",
+      "wall_ms": 22.373599997081328,
+      "engine_ms": 20.9218,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 10,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 25.693499999761116,
+      "engine_ms": 3.5587,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 11,
+      "query": "report",
+      "wall_ms": 7.442900001478847,
+      "engine_ms": 5.8561000000000005,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 11,
+      "query": "测试报告",
+      "wall_ms": 32.03199999916251,
+      "engine_ms": 12.056199999999999,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 11,
+      "query": "csbg",
+      "wall_ms": 10.140499998669839,
+      "engine_ms": 9.061,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 11,
+      "query": "ceuibcgc",
+      "wall_ms": 6.45509999958449,
+      "engine_ms": 5.435,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 11,
+      "query": "path:documents",
+      "wall_ms": 54.17739999757032,
+      "engine_ms": 52.6209,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 11,
+      "query": "report 2026",
+      "wall_ms": 20.003400000859983,
+      "engine_ms": 18.7763,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 11,
+      "query": "report | invoice",
+      "wall_ms": 33.0720999991172,
+      "engine_ms": 31.7071,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 11,
+      "query": "a",
+      "wall_ms": 39.62419999879785,
+      "engine_ms": 21.4155,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 11,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 4.464900001039496,
+      "engine_ms": 3.2956000000000003,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 12,
+      "query": "report",
+      "wall_ms": 27.643000001262408,
+      "engine_ms": 5.8791,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 12,
+      "query": "测试报告",
+      "wall_ms": 12.537099999462953,
+      "engine_ms": 11.450999999999999,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 12,
+      "query": "csbg",
+      "wall_ms": 19.971500001702225,
+      "engine_ms": 7.9661,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 12,
+      "query": "ceuibcgc",
+      "wall_ms": 28.325899998890236,
+      "engine_ms": 5.2662,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 12,
+      "query": "path:documents",
+      "wall_ms": 64.20269999944139,
+      "engine_ms": 52.9072,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 12,
+      "query": "report 2026",
+      "wall_ms": 22.500300001411233,
+      "engine_ms": 21.2912,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 12,
+      "query": "report | invoice",
+      "wall_ms": 51.947399999335175,
+      "engine_ms": 34.1233,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 12,
+      "query": "a",
+      "wall_ms": 35.659100001794286,
+      "engine_ms": 22.0181,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 12,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 4.879500000242842,
+      "engine_ms": 3.6378,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 13,
+      "query": "report",
+      "wall_ms": 8.202700002584606,
+      "engine_ms": 6.4147,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 13,
+      "query": "测试报告",
+      "wall_ms": 36.99090000009164,
+      "engine_ms": 11.3216,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 13,
+      "query": "csbg",
+      "wall_ms": 10.225800000625895,
+      "engine_ms": 9.0458,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 13,
+      "query": "ceuibcgc",
+      "wall_ms": 6.030800002918113,
+      "engine_ms": 4.8725000000000005,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 13,
+      "query": "path:documents",
+      "wall_ms": 73.66530000217608,
+      "engine_ms": 54.514,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 13,
+      "query": "report 2026",
+      "wall_ms": 42.119599998841295,
+      "engine_ms": 20.4679,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 13,
+      "query": "report | invoice",
+      "wall_ms": 33.41280000313418,
+      "engine_ms": 31.915899999999997,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 13,
+      "query": "a",
+      "wall_ms": 43.8490999986243,
+      "engine_ms": 21.0067,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 13,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 29.674199999135453,
+      "engine_ms": 3.9565,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 14,
+      "query": "report",
+      "wall_ms": 18.060499998682644,
+      "engine_ms": 6.413600000000001,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 14,
+      "query": "测试报告",
+      "wall_ms": 13.593499999842606,
+      "engine_ms": 12.177,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 14,
+      "query": "csbg",
+      "wall_ms": 33.433599997806596,
+      "engine_ms": 7.9665,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 14,
+      "query": "ceuibcgc",
+      "wall_ms": 6.4835000011953525,
+      "engine_ms": 5.4246,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 14,
+      "query": "path:documents",
+      "wall_ms": 69.25789999877452,
+      "engine_ms": 52.0242,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 14,
+      "query": "report 2026",
+      "wall_ms": 20.576900002197362,
+      "engine_ms": 19.3267,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 14,
+      "query": "report | invoice",
+      "wall_ms": 56.082299997797236,
+      "engine_ms": 35.6251,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 14,
+      "query": "a",
+      "wall_ms": 48.57389999961015,
+      "engine_ms": 23.1406,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 14,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 26.953699998557568,
+      "engine_ms": 3.7074,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 15,
+      "query": "report",
+      "wall_ms": 7.601799999974901,
+      "engine_ms": 6.2007,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 15,
+      "query": "测试报告",
+      "wall_ms": 13.521999997465173,
+      "engine_ms": 12.4545,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 15,
+      "query": "csbg",
+      "wall_ms": 31.338099997810787,
+      "engine_ms": 9.5155,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 15,
+      "query": "ceuibcgc",
+      "wall_ms": 7.957800000440329,
+      "engine_ms": 6.926200000000001,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 15,
+      "query": "path:documents",
+      "wall_ms": 66.43819999953848,
+      "engine_ms": 52.9969,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 15,
+      "query": "report 2026",
+      "wall_ms": 42.2102000011364,
+      "engine_ms": 17.653499999999998,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 15,
+      "query": "report | invoice",
+      "wall_ms": 35.19070000038482,
+      "engine_ms": 33.779700000000005,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 15,
+      "query": "a",
+      "wall_ms": 22.325800000544405,
+      "engine_ms": 20.8566,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 15,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 21.923700001934776,
+      "engine_ms": 4.3014,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 16,
+      "query": "report",
+      "wall_ms": 8.614300000772346,
+      "engine_ms": 7.173900000000001,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 16,
+      "query": "测试报告",
+      "wall_ms": 29.190099998231744,
+      "engine_ms": 11.6387,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 16,
+      "query": "csbg",
+      "wall_ms": 9.594399998604786,
+      "engine_ms": 8.4533,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 16,
+      "query": "ceuibcgc",
+      "wall_ms": 6.174300000566291,
+      "engine_ms": 5.0501000000000005,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 16,
+      "query": "path:documents",
+      "wall_ms": 71.53460000336054,
+      "engine_ms": 53.0167,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 16,
+      "query": "report 2026",
+      "wall_ms": 43.53120000087074,
+      "engine_ms": 19.0727,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 16,
+      "query": "report | invoice",
+      "wall_ms": 34.96950000044308,
+      "engine_ms": 33.5717,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 16,
+      "query": "a",
+      "wall_ms": 48.00240000258782,
+      "engine_ms": 23.4742,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 16,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 27.615300001343712,
+      "engine_ms": 4.8253,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 17,
+      "query": "report",
+      "wall_ms": 9.33430000077351,
+      "engine_ms": 7.934399999999999,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 17,
+      "query": "测试报告",
+      "wall_ms": 12.895399999251822,
+      "engine_ms": 11.7853,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 17,
+      "query": "csbg",
+      "wall_ms": 11.736300002667122,
+      "engine_ms": 10.4865,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 17,
+      "query": "ceuibcgc",
+      "wall_ms": 7.610599997860845,
+      "engine_ms": 6.492699999999999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 17,
+      "query": "path:documents",
+      "wall_ms": 71.4484000018274,
+      "engine_ms": 54.6362,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 17,
+      "query": "report 2026",
+      "wall_ms": 21.195600002101855,
+      "engine_ms": 20.1186,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 17,
+      "query": "report | invoice",
+      "wall_ms": 49.23790000248118,
+      "engine_ms": 32.3907,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 17,
+      "query": "a",
+      "wall_ms": 21.996100000251317,
+      "engine_ms": 20.7443,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 17,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 4.642299998522503,
+      "engine_ms": 3.4934,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 18,
+      "query": "report",
+      "wall_ms": 7.3308999999426305,
+      "engine_ms": 5.9297,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 18,
+      "query": "测试报告",
+      "wall_ms": 22.257200002059108,
+      "engine_ms": 11.205100000000002,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 18,
+      "query": "csbg",
+      "wall_ms": 8.910300002753502,
+      "engine_ms": 7.763199999999999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 18,
+      "query": "ceuibcgc",
+      "wall_ms": 6.805099998018704,
+      "engine_ms": 5.7717,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 18,
+      "query": "path:documents",
+      "wall_ms": 76.50230000217562,
+      "engine_ms": 54.6987,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 18,
+      "query": "report 2026",
+      "wall_ms": 39.87380000035046,
+      "engine_ms": 17.872,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 18,
+      "query": "report | invoice",
+      "wall_ms": 46.43930000020191,
+      "engine_ms": 33.308,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 18,
+      "query": "a",
+      "wall_ms": 36.17349999694852,
+      "engine_ms": 21.1113,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 18,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 29.23490000102902,
+      "engine_ms": 4.1809,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 19,
+      "query": "report",
+      "wall_ms": 7.160500001191394,
+      "engine_ms": 5.6934000000000005,
+      "total": 2599,
+      "returned": 100
+    },
+    {
+      "round": 19,
+      "query": "测试报告",
+      "wall_ms": 11.787599996750942,
+      "engine_ms": 10.6685,
+      "total": 7,
+      "returned": 7
+    },
+    {
+      "round": 19,
+      "query": "csbg",
+      "wall_ms": 10.257699999783654,
+      "engine_ms": 9.232000000000001,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 19,
+      "query": "ceuibcgc",
+      "wall_ms": 18.272799999976996,
+      "engine_ms": 5.500299999999999,
+      "total": 0,
+      "returned": 0
+    },
+    {
+      "round": 19,
+      "query": "path:documents",
+      "wall_ms": 53.679699998610886,
+      "engine_ms": 52.0966,
+      "total": 7164,
+      "returned": 100
+    },
+    {
+      "round": 19,
+      "query": "report 2026",
+      "wall_ms": 38.19920000023558,
+      "engine_ms": 19.256700000000002,
+      "total": 11,
+      "returned": 11
+    },
+    {
+      "round": 19,
+      "query": "report | invoice",
+      "wall_ms": 33.52480000103242,
+      "engine_ms": 31.9862,
+      "total": 2600,
+      "returned": 100
+    },
+    {
+      "round": 19,
+      "query": "a",
+      "wall_ms": 46.17030000008526,
+      "engine_ms": 21.453599999999998,
+      "total": 1746741,
+      "returned": 100
+    },
+    {
+      "round": 19,
+      "query": "zzzz_nonexistent_benchmark_token_99999",
+      "wall_ms": 28.120800001488533,
+      "engine_ms": 3.5414000000000003,
+      "total": 0,
+      "returned": 0
+    }
+  ]
+}

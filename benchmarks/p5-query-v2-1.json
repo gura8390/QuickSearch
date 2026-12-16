@@ -1,0 +1,157 @@
+{
+  "exe": "D:\\codex\\01-桌面工具\\QuickSearch\\.build\\release\\QuickSearch.exe",
+  "data_dir": "D:\\codex\\_tasks\\QuickSearch\\perf-20261217\\data-v2",
+  "index_bytes": 130715411,
+  "workers": null,
+  "rounds": 20,
+  "limit": 100,
+  "queries": [
+    "report",
+    "测试报告",
+    "csbg",
+    "ceuibcgc",
+    "path:documents",
+    "report 2026",
+    "report | invoice",
+    "a",
+    "zzzz_nonexistent_benchmark_token_99999"
+  ],
+  "ready": {
+    "benchmark_scan_cap_requested": null,
+    "benchmark_workers_requested": null,
+    "entries": 2790156,
+    "load_ms": 379.5285,
+    "parallel_state": {
+      "actual_pool_workers": null,
+      "requested_scan_cap": null,
+      "requested_workers": null,
+      "scan_cap": 0
+    },
+    "pid": 1240,
+    "profile_log_enabled": false,
+    "ready": true
+  },
+  "load_ms": 379.5285,
+  "idle_memory": {
+    "working_set": 141844480,
+    "peak_working_set": 310190080,
+    "private_bytes": 134365184,
+    "threads": 5,
+    "handles": 128,
+    "cpu_seconds": 0.359375
+  },
+  "warmup_two_rounds": true,
+  "query_wall_seconds": 3.069720599996799,
+  "memory_after_queries": {
+    "working_set": 155402240,
+    "peak_working_set": 310190080,
+    "private_bytes": 147238912,
+    "threads": 13,
+    "handles": 129,
+    "cpu_seconds": 16.453125
+  },
+  "latency": {
+    "report": {
+      "hits": 2599,
+      "p50_ms": 4.8130500000000005,
+      "p95_ms": 7.9927,
+      "min_ms": 4.1351,
+      "max_ms": 7.9927,
+      "samples": 20
+    },
+    "测试报告": {
+      "hits": 7,
+      "p50_ms": 6.57475,
+      "p95_ms": 12.886,
+      "min_ms": 6.1368,
+      "max_ms": 12.886,
+      "samples": 20
+    },
+    "csbg": {
+      "hits": 7,
+      "p50_ms": 6.72265,
+      "p95_ms": 11.891,
+      "min_ms": 5.4803999999999995,
+      "max_ms": 11.891,
+      "samples": 20
+    },
+    "ceuibcgc": {
+      "hits": 7,
+      "p50_ms": 4.3919,
+      "p95_ms": 8.7802,
+      "min_ms": 3.9614000000000003,
+      "max_ms": 8.7802,
+      "samples": 20
+    },
+    "path:documents": {
+      "hits": 7164,
+      "p50_ms": 33.0244,
+      "p95_ms": 54.9861,
+      "min_ms": 31.901400000000002,
+      "max_ms": 54.9861,
+      "samples": 20
+    },
+    "report 2026": {
+      "hits": 11,
+      "p50_ms": 13.8536,
+      "p95_ms": 22.7859,
+      "min_ms": 13.0329,
+      "max_ms": 22.7859,
+      "samples": 20
+    },
+    "report | invoice": {
+      "hits": 2600,
+      "p50_ms": 25.6966,
+      "p95_ms": 41.9163,
+      "min_ms": 24.113200000000003,
+      "max_ms": 41.9163,
+      "samples": 20
+    },
+    "a": {
+      "hits": 1747268,
+      "p50_ms": 14.71895,
+      "p95_ms": 23.1098,
+      "min_ms": 13.5463,
+      "max_ms": 23.1098,
+      "samples": 20
+    },
+    "zzzz_nonexistent_benchmark_token_99999": {
+      "hits": 0,
+      "p50_ms": 3.1519,
+      "p95_ms": 6.7251,
+      "min_ms": 2.6829,
+      "max_ms": 6.7251,
+      "samples": 20
+    }
+  },
+  "cache_stats": {
+    "base_capacity_bytes": 0,
+    "base_len": 0,
+    "bitmap_capacity_bytes": 0,
+    "buffer_capacity_bytes": 0,
+    "build_ms": 0.0,
+    "builds": 0,
+    "dirty_capacity_bytes": 0,
+    "dirty_len": 0,
+    "gram_capacity_bytes": 11160832,
+    "gram_len": 2790195,
+    "merge_ms": 0.0,
+    "merges": 0,
+    "prefix_capacity_bytes": 0,
+    "prefix_len": 0,
+    "publish_ms": 0.0,
+    "published_results": 0,
+    "typed_prefix_capacity_bytes": 0
+  },
+  "qps": 58.63725838768117,
+  "memory_after_idle": {
+    "working_set": 155402240,
+    "peak_working_set": 310190080,
+    "private_bytes": 147238912,
+    "threads": 13,
+    "handles": 129,
+    "cpu_seconds": 16.453125
+  },
+  "all_ok": true,
+  "exit_code": 0
+}

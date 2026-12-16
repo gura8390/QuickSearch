@@ -52,6 +52,75 @@
 
 等待时间在“设置”中修改，范围1～3600秒。仅托盘中常驻一个进程不等于所有系统文件缓存消失；Private、Working Set、CPU和唤醒成本须分别测量。性能实测数据见 [BENCHMARK.md](BENCHMARK.md)，不从此说明推定达标。
 
+## 详细实测数据（1.14.0-p5）
+
+测试时间：2026-12-17。环境：Windows 11 家庭版，系统版本 10.0.26300；Intel Core i9-14900HX（24 核 32 线程）；内存 15.7 GiB。使用同一份隔离的 2,790,195 条索引（文件 2,416,873、文件夹 373,283），`WWSSIDX2` 文件大小 130,715,411 B。原始结果和复现脚本在 `benchmarks/` 与 `scripts/`。
+
+### 查询引擎
+
+`scripts/benchmark-query-memory.py`：20 轮 × 9 条查询，`limit=100`，预热 2 轮。V2 结果取 3 次中位数（加载耗时范围 365.2–379.5 ms）；V1 为旧格式对照，取 2 次中位数。
+
+| 指标 | V2（WWSSIDX2） | V1（WWSSIDX1） |
+| --- | ---: | ---: |
+| 索引磁盘 | **130.7 MB（124.7 MiB）** | 164.2 MB（156.6 MiB） |
+| 加载耗时 | **366.5 ms** | 414.4 ms |
+| 加载后 Working Set | 135.3 MiB | 135.2 MiB |
+| 加载后 Private Bytes | 128.1 MiB | 128.1 MiB |
+| 查询后 Working Set | 148.2 MiB | 148.3 MiB |
+| 查询后 Private Bytes | 140.8 MiB | 140.5 MiB |
+| 查询后线程数 | 13 | 13 |
+| 查询后句柄数 | 129 | 129 |
+| 198 次查询 CPU 时间 | **16.45 s** | 17.83 s |
+| 查询 QPS | **58.6** | 55.8 |
+| 加载峰值 Working Set | 295.8 MiB | 295.8 MiB |
+
+查询延迟中位数（P50 / P95，单位 ms；V2 三次中位数、V1 两次中位数）：
+
+| 查询 | 命中数 | V2 P50 / P95 | V1 P50 / P95 |
+| --- | ---: | ---: | ---: |
+| `report` | 2,599 | 4.81 / 7.99 | 5.19 / 7.68 |
+| `测试报告` | 7 | 6.57 / 11.40 | 6.88 / 12.15 |
+| `csbg` | 7 | 6.72 / 10.28 | 7.55 / 10.91 |
+| `ceuibcgc` | 7 | 4.39 / 7.64 | 4.81 / 8.24 |
+| `path:documents` | 7,164 | 33.57 / 54.25 | 35.17 / 54.74 |
+| `report 2026` | 11 | 14.22 / 21.63 | 14.76 / 22.90 |
+| `report \| invoice` | 2,600 | 25.73 / 41.92 | 27.84 / 41.44 |
+| `a` | 1,747,268 | 14.76 / 23.19 | 16.13 / 24.86 |
+| 无结果长串 | 0 | 3.15 / 5.84 | 3.54 / 5.03 |
+
+### MCP 服务
+
+`scripts/benchmark-mcp.py`：同一个 279 万条 V2 索引，MCP 服务使用 `--mcp-port 0 --mcp-idle-seconds 1`；20 轮 × 9 条查询（HTTP 请求、限 100 条路径），共 180 次搜索。首次搜索包含索引加载，耗时 385.4 ms。
+
+| 时机 | Working Set | Private Bytes | 线程 | CPU 时间 |
+| --- | ---: | ---: | ---: | ---: |
+| 启动后、未加载索引 | 9.5 MiB | 1.8 MiB | 6 | 0.016 s |
+| 首次搜索加载后 | 147.2 MiB | 139.6 MiB | 14 | 0.516 s |
+| 180 次搜索后 | 148.4 MiB | 140.5 MiB | 14 | 15.33 s |
+| 空闲 1 秒并完成回收后 | 12.5 MiB | 3.5 MiB | 14 | 15.34 s |
+
+MCP `get_status` 实测 `index.loaded`：首次搜索后 `true`，空闲回收后 `false`；QPS 34.8（包含 HTTP 建连、JSON 编解码和路径序列化）。MCP 当前工具：`search_files`、`get_status`、`get_settings`、`update_settings`、`show_window`、`open_settings`、`hide_to_tray`、`exit_app`。
+
+MCP 搜索延迟（P50 / P95，单位 ms，含本地 HTTP 和 JSON 开销）：
+
+| 查询 | 命中总数 | P50 / P95 |
+| --- | ---: | ---: |
+| `report` | 2,599 | 12.71 / 18.13 |
+| `测试报告` | 7 | 18.39 / 36.48 |
+| `csbg` | 7 | 23.87 / 31.53 |
+| `ceuibcgc` | 7 | 25.34 / 29.90 |
+| `path:documents` | 7,164 | 53.93 / 76.50 |
+| `report 2026` | 11 | 24.42 / 42.21 |
+| `report \| invoice` | 2,600 | 41.12 / 51.95 |
+| `a` | 1,747,268 | 38.11 / 48.00 |
+| 无结果长串 | 0 | 20.17 / 29.23 |
+
+### 宿主与验证
+
+- 本地安装版 p5 托盘宿主（`--tray`）：Working Set 15.4 MiB、Private 3.6 MiB、7 个线程；索引不在托盘进程中加载。
+- 测试：`cargo` 单元测试 172 个、主程序单元测试 8 个、集成测试 22 个，共 **202 个全部通过**；`clippy --all-targets -D warnings` 零警告。
+- MCP 端到端：已完成 `initialize`、`tools/list`、搜索、状态读取、设置修改/失败校验、显示窗口、隐藏到托盘、打开设置、宿主配置重载、退出和空闲回收；安装版 p5 的 `--query report` 命中 2599 条。
+
 ## 数据一致性
 
 轻量进程持续接收系统文件变化，内存队列有4096路径／2MiB的上限。搜索进程处理后确认序号；迟到的通知继续来自同一事件源，不能在一次用户态快照后截断。空闲接收线程等待系统事件，不按固定间隔写入请求。
@@ -84,6 +153,6 @@
 - **技术分支**：`clear-1.1.5`（澄明原生工具风 Rust + `egui` 界面重构技术分支，含已知缺陷说明）。
 - 使用 `scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build` 构建；Windows SDK 和 MSVC 配置沿用本地现有脚本。
 - 发布打包使用 `scripts/package-release.ps1`，生成 `.build\package\极搜-<版本>-windows-x64.zip` 与 SHA256 校验文件。
-- 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`；隔离索引的查询延迟、内存与 CPU 实测使用 `scripts/benchmark-query-memory.py`（结果口径见 `BENCHMARK.md` 第 7 节）。实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
+- 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`；隔离索引的查询延迟、内存与 CPU 实测使用 `scripts/benchmark-query-memory.py`，MCP 端到端内存与延迟使用 `scripts/benchmark-mcp.py`；原始结果在 `benchmarks/`，口径见 `BENCHMARK.md`。实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
 
 本版没有用清空工作集来冒充释放私有提交，也没有直接将旧变长数据库强转为内存映射结构。内存映射的取舍见架构研究文档；本次主机制是退出整个搜索进程，释放其索引、缓存、线程及分配器资源。
