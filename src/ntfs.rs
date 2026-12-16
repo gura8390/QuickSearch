@@ -4,7 +4,7 @@
 //! 所有原始卷句柄都仅以读取权限打开；不会创建/更改 USN 日志或写入卷。
 use crate::engine::{
     self, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, Entry, Index, IndexDiagnostic,
-    IndexStats, ScanOptions, ScanProgress,
+    IndexStats, ScanOptions, ScanProgress, entry_size_u32, entry_time_u32,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,9 @@ pub fn build_with_report(
     {
         report.backup_privilege = backup_scope.finish()?;
     }
+    // Compact the arena after the whole-volume build and its journal replay.
+    // A failed allocation keeps the existing arena; the index stays valid.
+    let _ = index.intern_names(0);
     Ok((index, report))
 }
 
@@ -1107,6 +1110,15 @@ mod windows {
         size: Option<u64>,
         references: Vec<(u32, u64)>,
         data_runs: Vec<Run>,
+        bitmap_runs: Vec<Run>,
+        bitmap_size: Option<u64>,
+        bitmap_value: Option<Vec<u8>>,
+    }
+    struct Bootstrap {
+        runs: Vec<Run>,
+        bitmap_runs: Vec<Run>,
+        bitmap_size: Option<u64>,
+        bitmap_value: Option<Vec<u8>>,
     }
     struct Node {
         reference: u64,
@@ -1212,6 +1224,9 @@ mod windows {
             size: None,
             references: Vec::new(),
             data_runs: Vec::new(),
+            bitmap_runs: Vec::new(),
+            bitmap_size: None,
+            bitmap_value: None,
         };
         let name_begin = sink.as_ref().map_or(0, |sink| sink.links.len());
         let mut ended = false;
@@ -1353,6 +1368,33 @@ mod windows {
                         }
                     }
                 }
+                0xb0 if collect_runs => {
+                    // $BITMAP of $MFT marks which MFT records are in use.
+                    // Prefer the resident copy; large volumes use extents.
+                    if form == 0 {
+                        if number == 0 {
+                            result.bitmap_value =
+                                Some(resident_value(attribute)?.to_vec());
+                        }
+                    } else {
+                        ensure!(attribute.len() >= 64, "NTFS 位图属性头不完整");
+                        let lowest = read_u64(attribute, 16)?;
+                        let run_offset = read_u16(attribute, 32)? as usize;
+                        ensure!(
+                            read_u64(attribute, 24)? >= lowest
+                                && run_offset >= 64
+                                && run_offset < attribute.len(),
+                            "NTFS 位图属性映射头无效"
+                        );
+                        if lowest == 0 {
+                            result.bitmap_size = Some(read_u64(attribute, 48)?);
+                        }
+                        result.bitmap_runs.extend(decode_runs(
+                            attribute.get(run_offset..).context("NTFS 位图 runlist 越界")?,
+                            lowest,
+                        )?);
+                    }
+                }
                 _ => {}
             }
             offset += length;
@@ -1361,14 +1403,19 @@ mod windows {
         Ok(Some(result))
     }
 
-    fn bootstrap(volume: &mut Volume) -> Result<Vec<Run>> {
+    fn bootstrap(volume: &mut Volume) -> Result<Bootstrap> {
         let mut bytes = volume.read_at(volume.mft_lcn * volume.cluster, volume.record)?;
         let base = parse_record(volume, &mut bytes, 0, true, None)?.context("MFT 主记录未启用")?;
         let mut runs = base.data_runs;
+        let mut bitmap_runs = base.bitmap_runs;
+        let mut bitmap_size = base.bitmap_size;
+        let mut bitmap_value = base.bitmap_value;
         let mut todo: Vec<u64> = base
             .references
             .iter()
-            .filter(|(kind, reference)| *kind == 0x80 && reference & RECORD_MASK != 0)
+            .filter(|(kind, reference)| {
+                matches!(*kind, 0x80 | 0xb0) && reference & RECORD_MASK != 0
+            })
             .map(|(_, reference)| *reference)
             .collect();
         let mut seen = HashSet::from([base.reference]);
@@ -1395,11 +1442,20 @@ mod windows {
                     "MFT 碎片扩展引用序列不匹配"
                 );
                 runs.extend(record.data_runs);
+                bitmap_runs.extend(record.bitmap_runs);
+                if bitmap_size.is_none() {
+                    bitmap_size = record.bitmap_size;
+                }
+                if bitmap_value.is_none() {
+                    bitmap_value = record.bitmap_value;
+                }
                 todo.extend(
                     record
                         .references
                         .into_iter()
-                        .filter(|(kind, reference)| *kind == 0x80 && !seen.contains(reference))
+                        .filter(|(kind, reference)| {
+                            matches!(*kind, 0x80 | 0xb0) && !seen.contains(reference)
+                        })
                         .map(|(_, reference)| reference),
                 );
                 seen.insert(reference);
@@ -1438,7 +1494,36 @@ mod windows {
                 .is_some_and(|bytes| bytes >= volume.mft_length),
             "MFT runlist 未覆盖完整有效数据"
         );
-        Ok(runs)
+        bitmap_runs.sort_unstable_by_key(|run| run.vcn);
+        bitmap_runs.dedup_by_key(|run| run.vcn);
+        Ok(Bootstrap {
+            runs,
+            bitmap_runs,
+            bitmap_size,
+            bitmap_value,
+        })
+    }
+
+    /// Reads the `$MFT::$BITMAP` stream. Returning `None` only disables the
+    /// free-record skip for this scan; every parser validation still runs for
+    /// all records, so a missing or unusual bitmap cannot drop live entries.
+    fn read_mft_bitmap(
+        volume: &mut Volume,
+        bootstrap: &Bootstrap,
+        record_count: u64,
+    ) -> Option<Vec<u8>> {
+        let needed = usize::try_from(record_count.div_ceil(8)).ok()?;
+        if needed == 0 || needed > 16 * 1024 * 1024 {
+            return None;
+        }
+        if let Some(value) = &bootstrap.bitmap_value {
+            return (value.len() >= needed).then(|| value[..needed].to_vec());
+        }
+        let size = bootstrap.bitmap_size?;
+        if size < needed as u64 || bootstrap.bitmap_runs.is_empty() {
+            return None;
+        }
+        volume.read_stream(&bootstrap.bitmap_runs, 0, needed).ok()
     }
 
     struct DirectoryName {
@@ -2267,11 +2352,15 @@ mod windows {
         let mut stages = vec![marker("volume-open", started, &[])];
         let mut volume = Volume::open(letter)?;
         let checkpoint = volume.checkpoint()?;
-        let runs = bootstrap(&mut volume)?;
+        let bootstrap = bootstrap(&mut volume)?;
+        let runs = bootstrap.runs.clone();
         stages.push(marker(
             "mft-bootstrap-complete",
             started,
-            &[("extent_count", runs.len())],
+            &[
+                ("extent_count", runs.len()),
+                ("bitmap_extents", bootstrap.bitmap_runs.len()),
+            ],
         ));
         let record_count = volume.mft_length / volume.record as u64;
         ensure!(
@@ -2289,6 +2378,7 @@ mod windows {
         let mut extensions = Vec::new();
         let mut required = HashSet::new();
         let mut seen_extensions = HashSet::new();
+        let bitmap = read_mft_bitmap(&mut volume, &bootstrap, record_count);
         let mut offset = 0;
         let mut scan_buffer = AlignedBuffer::new(CHUNK, volume.sector)?;
         let mut last_progress = Instant::now();
@@ -2302,6 +2392,12 @@ mod windows {
                 .enumerate()
             {
                 let number = offset / record_size as u64 + part as u64;
+                if let Some(bitmap) = &bitmap {
+                    let byte = (number / 8) as usize;
+                    if byte >= bitmap.len() || bitmap[byte] & (1 << (number % 8)) == 0 {
+                        continue;
+                    }
+                }
                 let parsed = parse_record(
                     &mut volume,
                     bytes,
@@ -2451,6 +2547,7 @@ mod windows {
         }
         let mut parent_ids: HashMap<u64, ParentState> = HashMap::new();
         let mut entries = Vec::with_capacity(links.len());
+        let mut big_sizes = Vec::new();
         let mut stats = IndexStats::default();
         for link in links {
             ensure!(!cancel.load(Ordering::Relaxed), "索引已取消");
@@ -2549,14 +2646,18 @@ mod windows {
                 stats.files += 1;
                 node.size
             };
+            let id = entries.len() as u32;
             entries.push(Entry {
                 name_start: link.start,
                 name_len: link.length,
                 parent: state.id,
                 attributes: node.attributes,
-                size,
-                modified,
+                size: entry_size_u32(size),
+                modified: entry_time_u32(modified),
             });
+            if size >= u32::MAX as u64 {
+                big_sizes.push((id, size));
+            }
         }
         stages.push(marker(
             "entries-finalized",
@@ -2576,7 +2677,7 @@ mod windows {
         drop(cache);
         drop(parent_ids);
         stats.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let mut index = Index::from_components(entries, arena, directories, stats)?;
+        let mut index = Index::from_components(entries, big_sizes, arena, directories, stats)?;
         stages.push(index_marker(
             "intermediates-dropped-and-sorted",
             started,

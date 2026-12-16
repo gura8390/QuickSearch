@@ -148,9 +148,9 @@ fn typed_kernel_changes_preserve_directory_children_and_update_namespace() {
     })
     .unwrap();
 
-    let modified = 1_700_000_123;
+    let modified: u32 = 1_700_000_123;
     let after = state.lock().unwrap().changes.len();
-    set_directory_modified(&directory, modified);
+    set_directory_modified(&directory, u64::from(modified));
     wait_for(&state, "目录修改时间的真实Action=3", |observed| {
         modified_seen(observed, after, &directory)
             && observed.index.entries()[directory_id].modified == modified

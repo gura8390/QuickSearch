@@ -40,8 +40,8 @@ fn fixture() -> Index {
             name_len: name.len() as u32,
             parent,
             attributes,
-            size: ordinal as u64 * 100,
-            modified: 1_700_000_000 + ordinal as u64,
+            size: ordinal as u32 * 100,
+            modified: 1_700_000_000 + ordinal as u32,
         });
         names.push_str(name);
     }

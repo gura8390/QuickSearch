@@ -168,8 +168,8 @@ mod tests {
                     name_len: name.len() as u32,
                     parent: (id as u32).wrapping_mul(7),
                     attributes: *attributes,
-                    size: 101 + id as u64 * 13,
-                    modified: 1_700_000_000 + id as u64,
+                    size: 101 + id as u32 * 13,
+                    modified: 1_700_000_000 + id as u32,
                 }
             })
             .collect();
@@ -187,7 +187,7 @@ mod tests {
             .collect()
     }
 
-    fn snapshot(entries: &[Entry]) -> Vec<(u32, u32, u32, u32, u64, u64)> {
+    fn snapshot(entries: &[Entry]) -> Vec<(u32, u32, u32, u32, u32, u32)> {
         entries
             .iter()
             .map(|entry| {

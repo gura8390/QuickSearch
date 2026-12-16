@@ -1,6 +1,6 @@
 [package]
 name = "quick-search"
-version = "1.14.0-p1"
+version = "1.14.0-p2"
 edition = "2024"
 rust-version = "1.95"
 description = "极搜：独立 Rust 文件索引与搜索"
@@ -37,4 +37,3 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
-

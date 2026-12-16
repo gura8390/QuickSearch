@@ -48,8 +48,8 @@ fn large_index_with_prefixes(prefixes: &[&str]) -> Index {
             name_len: name.len() as u32,
             parent: id % 3,
             attributes,
-            size: u64::from(id) * 7,
-            modified: 1_700_000_000 + u64::from(id),
+            size: id * 7,
+            modified: 1_700_000_000 + id,
         });
         names.push_str(&name);
     }

@@ -33,8 +33,8 @@ fn cold_sparse_dense_bitmap_all_ids_and_all_options_equal_reference() {
             name_len: name.len() as u32,
             parent: i % 3,
             attributes: 0,
-            size: u64::from(i),
-            modified: 1_700_000_000 + u64::from(i),
+            size: i,
+            modified: 1_700_000_000 + i,
         });
         names.push_str(&name);
     }

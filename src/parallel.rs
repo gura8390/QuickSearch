@@ -7,7 +7,10 @@ use std::{cmp::Ordering, sync::OnceLock};
 pub(crate) const MIN_PARALLEL_ENTRIES: usize = 50_000;
 pub(crate) const MAX_SCAN_TASKS: usize = 96;
 const SCAN_PARTITION_GRAIN_ENTRIES: usize = 32_768;
-const MAX_WORKERS: usize = 24;
+// Interactive searches only need a small number of workers. Keeping the
+// default pool at 8 bounds thread stacks, allocator arenas and private commit
+// while still leaving ample parallelism for sub-millisecond queries.
+const MAX_WORKERS: usize = 8;
 static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
 static WORKER_CONFIGURATION: OnceLock<WorkerConfiguration> = OnceLock::new();
 

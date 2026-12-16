@@ -26,6 +26,24 @@ const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 const INCREMENTAL_LARGE_BYTES: usize = 16 * 1024 * 1024;
 const HIBERNATION_NAME_GROWTH_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const BIG_SIZE_SENTINEL: u32 = u32::MAX;
+// Name-prefix keys cost 8 bytes per indexed item (~22 MiB at 2.8 million
+// entries). Experiment: scan with the existing comparator instead.
+// Unit tests keep the optimization enabled so its lifecycle stays covered;
+// release builds trade the ~22 MiB table for the slower comparator.
+const ENABLE_NAME_PREFIX_KEYS: bool = cfg!(test);
+
+pub(crate) fn entry_size_u32(size: u64) -> u32 {
+    if size >= BIG_SIZE_SENTINEL as u64 {
+        BIG_SIZE_SENTINEL
+    } else {
+        size as u32
+    }
+}
+
+pub(crate) fn entry_time_u32(seconds: u64) -> u32 {
+    seconds.min(u32::MAX as u64) as u32
+}
 
 fn wake_order_magic(sort: SortOrder) -> Result<&'static [u8; 8]> {
     match sort {
@@ -150,8 +168,13 @@ pub struct Entry {
     pub name_len: u32,
     pub parent: u32,
     pub attributes: u32,
-    pub size: u64,
-    pub modified: u64,
+    // Sizes below u32::MAX are stored inline. Larger files use the sentinel
+    // u32::MAX and the Index::big_sizes side table, preserving the file wire
+    // format without keeping an 8-byte size for every entry in memory.
+    pub size: u32,
+    // Unix seconds; the previous u64 representation only ever carried
+    // seconds and this covers dates through 2106.
+    pub modified: u32,
 }
 
 impl Entry {
@@ -215,6 +238,8 @@ impl ChangeImpact {
 #[derive(Debug)]
 pub struct Index {
     pub(crate) entries: Vec<Entry>,
+    // Sorted by id. Only the few files at or above 4 GiB are present.
+    pub(crate) big_sizes: Vec<(u32, u64)>,
     // UTF-8 is guaranteed by the type; entry offsets and lengths remain byte based.
     pub(crate) names: String,
     pub(crate) directories: DirectoryPool,
@@ -383,6 +408,7 @@ impl Index {
     pub fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            big_sizes: Vec::new(),
             names: String::new(),
             directories: DirectoryPool::new(),
             stats: IndexStats::default(),
@@ -396,15 +422,18 @@ impl Index {
 
     pub(crate) fn from_components(
         entries: Vec<Entry>,
+        big_sizes: Vec<(u32, u64)>,
         names: Vec<u8>,
         directories: Vec<String>,
         stats: IndexStats,
     ) -> Result<Self> {
-        Self::from_parts(
+        Self::from_parts_inner(
             entries,
+            big_sizes,
             String::from_utf8(names).context("索引名称编码损坏")?,
             directories,
             stats,
+            false,
         )
     }
 
@@ -414,7 +443,7 @@ impl Index {
         directories: Vec<String>,
         stats: IndexStats,
     ) -> Result<Self> {
-        Self::from_parts_inner(entries, names, directories, stats, false)
+        Self::from_parts_inner(entries, Vec::new(), names, directories, stats, false)
     }
 
     /// Build a small, in-memory searchable view of Windows launch entries.
@@ -441,11 +470,12 @@ impl Index {
             files: entries.len() as u64,
             ..Default::default()
         };
-        Self::from_parts_inner(entries, names, targets, stats, true)
+        Self::from_parts_inner(entries, Vec::new(), names, targets, stats, true)
     }
 
     fn from_parts_inner(
         entries: Vec<Entry>,
+        big_sizes: Vec<(u32, u64)>,
         names: String,
         directories: Vec<String>,
         stats: IndexStats,
@@ -500,6 +530,7 @@ impl Index {
         );
         let mut index = Self {
             entries,
+            big_sizes,
             names,
             directories: DirectoryPool::from_strings(directories)?,
             stats,
@@ -537,6 +568,7 @@ impl Index {
         );
         let Self {
             entries,
+            big_sizes,
             names,
             directories,
             stats,
@@ -556,6 +588,7 @@ impl Index {
         self.incremental = IncrementalState::default();
         let names_offset = self.names.len() as u32;
         let parent_offset = self.directories.len() as u32;
+        let entry_offset = self.entries.len() as u32;
         self.names
             .try_reserve_exact(names.len())
             .context("无法预留合并名称缓冲")?;
@@ -570,6 +603,8 @@ impl Index {
             entry.parent += parent_offset;
             entry
         }));
+        self.big_sizes
+            .extend(big_sizes.into_iter().map(|(id, size)| (id + entry_offset, size)));
         self.stats.files += stats.files;
         self.stats.folders += stats.folders;
         self.stats.errors += stats.errors;
@@ -591,6 +626,44 @@ impl Index {
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
+    /// Full file size for an entry, including values kept in the overflow
+    /// table. Callers that only need the common inline value may read
+    /// `Entry::size`, but must treat `BIG_SIZE_SENTINEL` as "look it up".
+    pub fn entry_size(&self, id: usize) -> u64 {
+        let Some(entry) = self.entries.get(id) else {
+            return 0;
+        };
+        if entry.size != BIG_SIZE_SENTINEL {
+            return u64::from(entry.size);
+        }
+        self.big_sizes
+            .binary_search_by_key(&(id as u32), |&(key, _)| key)
+            .ok()
+            .map_or(u64::from(BIG_SIZE_SENTINEL), |position| {
+                self.big_sizes[position].1
+            })
+    }
+
+    pub(crate) fn set_entry_size(&mut self, id: usize, size: u64) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        entry.size = entry_size_u32(size);
+        let key = id as u32;
+        match self.big_sizes.binary_search_by_key(&key, |&(key, _)| key) {
+            Ok(position) if entry.size == BIG_SIZE_SENTINEL => {
+                self.big_sizes[position].1 = size;
+            }
+            Ok(position) => {
+                self.big_sizes.remove(position);
+            }
+            Err(position) if entry.size == BIG_SIZE_SENTINEL => {
+                self.big_sizes.insert(position, (key, size));
+            }
+            Err(_) => {}
+        }
+    }
+
     pub fn names(&self) -> &str {
         &self.names
     }
@@ -942,6 +1015,9 @@ impl Index {
 
     pub(crate) fn name_prefix_keys(&self) -> Option<&[u64]> {
         use rayon::prelude::*;
+        if !ENABLE_NAME_PREFIX_KEYS {
+            return None;
+        }
         if self.entries.len() < crate::parallel::MIN_PARALLEL_ENTRIES {
             return None;
         }
@@ -1294,14 +1370,16 @@ impl Index {
             reserve_incremental_vec(&mut self.entries, 1, 4 * 1024 * 1024)?;
             self.reserve_incremental_names(name.len())?;
         }
+        let id = self.entries.len();
         self.entries.push(Entry {
             name_start: self.names.len() as u32,
             name_len: name.len() as u32,
             parent,
             attributes,
-            size,
-            modified,
+            size: entry_size_u32(size),
+            modified: entry_time_u32(modified),
         });
+        self.set_entry_size(id, size);
         self.names.push_str(name);
         self.append_name_prefix(name, attributes);
         self.append_name_gram(name, parent);
@@ -1384,6 +1462,51 @@ impl Index {
             ..Default::default()
         };
         let arena = self.names.as_bytes();
+        if !self.big_sizes.is_empty() {
+            // Entry ids are stable result identities, but sorting reorders the
+            // array. Preserve the full sizes of >4 GiB entries while their
+            // compact rows move to new positions.
+            let mut ordered: Vec<(Entry, Option<u64>)> = self
+                .entries
+                .drain(..)
+                .enumerate()
+                .map(|(id, entry)| {
+                    let size = (entry.size == BIG_SIZE_SENTINEL).then(|| {
+                        self.big_sizes
+                            .binary_search_by_key(&(id as u32), |&(key, _)| key)
+                            .ok()
+                            .map_or(u64::from(BIG_SIZE_SENTINEL), |position| {
+                                self.big_sizes[position].1
+                            })
+                    });
+                    (entry, size)
+                })
+                .collect();
+            ordered.sort_unstable_by(|(left, _), (right, _)| {
+                left.parent.cmp(&right.parent).then_with(|| {
+                    let left_name = &arena
+                        [left.name_start as usize..left.name_start as usize + left.name_len as usize];
+                    let right_name = &arena[right.name_start as usize
+                        ..right.name_start as usize + right.name_len as usize];
+                    left_name.cmp(right_name)
+                })
+            });
+            self.entries = ordered.iter().map(|(entry, _)| *entry).collect();
+            self.big_sizes = ordered
+                .iter()
+                .enumerate()
+                .filter_map(|(id, (_, size))| size.map(|size| (id as u32, size)))
+                .collect();
+            self.incremental.sorted_len = self.entries.len();
+            self.incremental.deleted_count = self
+                .entries
+                .iter()
+                .filter(|entry| entry.attributes & ATTR_DELETED != 0)
+                .count();
+            self.incremental.original_names.clear();
+            self.incremental.delta_lookup.clear();
+            return;
+        }
         self.entries.sort_unstable_by(|left, right| {
             left.parent.cmp(&right.parent).then_with(|| {
                 let left_name = &arena
@@ -1857,15 +1980,16 @@ impl Index {
                     } else if actual_name != self.name(id) {
                         "actual_name_changed"
                     } else {
-                        if (previous.attributes, previous.size, previous.modified)
-                            != (*attributes, *size, *modified)
+                        let modified = entry_time_u32(*modified);
+                        if (previous.attributes, self.entry_size(id), previous.modified)
+                            != (*attributes, *size, modified)
                         {
                             impact.mark_parent(previous.parent);
                         }
                         self.entries[id].attributes = *attributes;
-                        self.entries[id].size = *size;
-                        self.entries[id].modified = *modified;
-                        if previous.modified != *modified {
+                        self.set_entry_size(id, *size);
+                        self.entries[id].modified = modified;
+                        if previous.modified != modified {
                             self.mark_entry_name_order_dirty(id);
                         }
                         metadata_only = true;
@@ -2067,15 +2191,18 @@ impl Index {
                             && attributes & ATTR_DIRECTORY == 0
                             && self.name(id) == name
                         {
-                            let entry = &mut self.entries[id];
-                            let date_changed = entry.modified != modified;
-                            if (entry.attributes, entry.size, entry.modified)
-                                != (attributes, size, modified)
+                            let modified = entry_time_u32(modified);
+                            let date_changed = self.entries[id].modified != modified;
+                            if (
+                                self.entries[id].attributes,
+                                self.entry_size(id),
+                                self.entries[id].modified,
+                            ) != (attributes, size, modified)
                             {
-                                impact.mark_parent(entry.parent);
-                                entry.attributes = attributes;
-                                entry.size = size;
-                                entry.modified = modified;
+                                impact.mark_parent(self.entries[id].parent);
+                                self.entries[id].attributes = attributes;
+                                self.set_entry_size(id, size);
+                                self.entries[id].modified = modified;
                             }
                             if date_changed {
                                 self.mark_entry_name_order_dirty(id);
@@ -2100,8 +2227,8 @@ impl Index {
                             let previous = self.entries[id];
                             self.update_entry_name(id, name)?;
                             self.entries[id].attributes = attributes;
-                            self.entries[id].size = size;
-                            self.entries[id].modified = modified;
+                            self.set_entry_size(id, size);
+                            self.entries[id].modified = entry_time_u32(modified);
                             if (previous.attributes ^ attributes) & ATTR_DIRECTORY != 0
                                 && let Some(Some(keys)) = self.name_prefixes.get_mut()
                             {
@@ -2306,7 +2433,7 @@ impl Index {
             .context("休眠名称池未完成准备")? as u64)
     }
 
-    fn intern_names(&mut self, spare: usize) -> Result<()> {
+    pub(crate) fn intern_names(&mut self, spare: usize) -> Result<()> {
         if let Some(names) =
             crate::name_pool::deduplicate_names_with_spare(&mut self.entries, &self.names, spare)?
         {
@@ -2357,7 +2484,7 @@ impl Index {
             self.directories.write_to(&mut out)?;
             let mut actual_files = 0u64;
             let mut actual_folders = 0u64;
-            for item in &self.entries {
+            for (id, item) in self.entries.iter().enumerate() {
                 if item.attributes & ATTR_DELETED == 0 {
                     if item.is_dir() {
                         actual_folders += 1;
@@ -2368,8 +2495,8 @@ impl Index {
                 for value in [item.name_start, item.name_len, item.parent, item.attributes] {
                     out.write_all(&value.to_le_bytes())?;
                 }
-                out.write_all(&item.size.to_le_bytes())?;
-                out.write_all(&item.modified.to_le_bytes())?;
+                out.write_all(&self.entry_size(id).to_le_bytes())?;
+                out.write_all(&u64::from(item.modified).to_le_bytes())?;
             }
             ensure!(
                 actual_files == self.stats.files && actual_folders == self.stats.folders,
@@ -2523,7 +2650,8 @@ impl Index {
             .context("内存不足，无法加载文件索引")?;
         let mut actual_files = 0;
         let mut actual_folders = 0;
-        let accept_entry = |item: Entry| {
+        let mut big_sizes: Vec<(u32, u64)> = Vec::new();
+        let accept_entry = |item: Entry, size64: u64| {
             let start = item.name_start as usize;
             let end = start
                 .checked_add(item.name_len as usize)
@@ -2557,6 +2685,9 @@ impl Index {
                 } else {
                     actual_files += 1;
                 }
+            }
+            if item.size == BIG_SIZE_SENTINEL {
+                big_sizes.push((entries.len() as u32, size64));
             }
             entries.push(item);
             Ok(())
@@ -2627,6 +2758,7 @@ impl Index {
         );
         let mut index = Self {
             entries,
+            big_sizes,
             names,
             directories,
             stats: IndexStats {
@@ -2748,6 +2880,9 @@ pub fn build(
     index.names.shrink_to_fit();
     index.directories.shrink_to_fit();
     index.sort_for_incremental();
+    // Keep the steady-state arena smaller after a fresh directory walk.
+    // Failure only keeps the previous arena; it never invalidates the index.
+    let _ = index.intern_names(0);
     progress(ScanProgress {
         files: index.stats.files,
         folders: index.stats.folders,
@@ -3625,7 +3760,7 @@ impl<R: Read> Read for HashedReader<R> {
 fn read_wire_entries<R: Read>(
     input: &mut HashedReader<R>,
     count: usize,
-    mut accept: impl FnMut(Entry) -> Result<()>,
+    mut accept: impl FnMut(Entry, u64) -> Result<()>,
 ) -> Result<()> {
     const WIRE_BYTES: usize = 32;
     const BATCH_RECORDS: usize = 2048;
@@ -3647,15 +3782,18 @@ fn read_wire_entries<R: Read>(
             .read_exact(&mut wire[..bytes])
             .context("索引记录块读取失败")?;
         for record in wire[..bytes].chunks_exact(WIRE_BYTES) {
+            let size = u64::from_le_bytes(record[16..24].try_into().expect("固定8字节字段"));
+            let modified =
+                u64::from_le_bytes(record[24..32].try_into().expect("固定8字节字段"));
             let item = Entry {
                 name_start: u32::from_le_bytes(record[0..4].try_into().expect("固定4字节字段")),
                 name_len: u32::from_le_bytes(record[4..8].try_into().expect("固定4字节字段")),
                 parent: u32::from_le_bytes(record[8..12].try_into().expect("固定4字节字段")),
                 attributes: u32::from_le_bytes(record[12..16].try_into().expect("固定4字节字段")),
-                size: u64::from_le_bytes(record[16..24].try_into().expect("固定8字节字段")),
-                modified: u64::from_le_bytes(record[24..32].try_into().expect("固定8字节字段")),
+                size: entry_size_u32(size),
+                modified: entry_time_u32(modified),
             };
-            accept(item)?;
+            accept(item, size)?;
         }
         remaining -= records;
     }
@@ -3795,7 +3933,7 @@ mod tests {
         wire
     }
 
-    fn chunk_entry_fields(entry: &Entry) -> (u32, u32, u32, u32, u64, u64) {
+    fn chunk_entry_fields(entry: &Entry) -> (u32, u32, u32, u32, u32, u32) {
         (
             entry.name_start,
             entry.name_len,
@@ -3831,13 +3969,19 @@ mod tests {
             legacy.checksum = seed;
             let mut expected = Vec::new();
             for _ in 0..count {
+                let name_start = legacy.u32().unwrap();
+                let name_len = legacy.u32().unwrap();
+                let parent = legacy.u32().unwrap();
+                let attributes = legacy.u32().unwrap();
+                let size = legacy.u64().unwrap();
+                let modified = legacy.u64().unwrap();
                 expected.push((
-                    legacy.u32().unwrap(),
-                    legacy.u32().unwrap(),
-                    legacy.u32().unwrap(),
-                    legacy.u32().unwrap(),
-                    legacy.u64().unwrap(),
-                    legacy.u64().unwrap(),
+                    name_start,
+                    name_len,
+                    parent,
+                    attributes,
+                    entry_size_u32(size),
+                    entry_time_u32(modified),
                 ));
             }
             let legacy_checksum = legacy.checksum;
@@ -3847,7 +3991,7 @@ mod tests {
             });
             input.checksum = seed;
             let mut actual = Vec::new();
-            read_wire_entries(&mut input, count, |entry| {
+            read_wire_entries(&mut input, count, |entry, _| {
                 actual.push(chunk_entry_fields(&entry));
                 Ok(())
             })
@@ -3892,7 +4036,7 @@ mod tests {
             reads: 0,
         });
         let mut seen = 0;
-        read_wire_entries(&mut input, 2049, |_| {
+        read_wire_entries(&mut input, 2049, |_, _| {
             seen += 1;
             Ok(())
         })
@@ -3905,7 +4049,7 @@ mod tests {
                 wire.truncate(wire.len() - missing);
                 let mut input = HashedReader::new(Cursor::new(wire));
                 let mut seen = 0;
-                let error = read_wire_entries(&mut input, count, |_| {
+                let error = read_wire_entries(&mut input, count, |_, _| {
                     seen += 1;
                     Ok(())
                 })
@@ -3944,7 +4088,7 @@ mod tests {
         }
         let mut input = HashedReader::new(Failing(Cursor::new(chunk_wire_fixture(1))));
         let mut seen = 0;
-        let error = read_wire_entries(&mut input, 1, |_| {
+        let error = read_wire_entries(&mut input, 1, |_, _| {
             seen += 1;
             Ok(())
         })
@@ -3958,7 +4102,7 @@ mod tests {
         assert_eq!(seen, 0);
         let mut input = HashedReader::new(Cursor::new(chunk_wire_fixture(4097)));
         let mut seen = 0;
-        let error = read_wire_entries(&mut input, 4097, |_| {
+        let error = read_wire_entries(&mut input, 4097, |_, _| {
             seen += 1;
             if seen == 201 {
                 anyhow::bail!("测试验证拒绝");
@@ -4179,7 +4323,7 @@ mod tests {
 
     #[test]
     fn unicode_metadata_empty_directory_and_round_trip() {
-        assert_eq!(std::mem::size_of::<Entry>(), 32);
+        assert_eq!(std::mem::size_of::<Entry>(), 24);
         let fixture = Fixture::new();
         fs::write(fixture.0.join("中文报告.txt"), b"1234567").unwrap();
         fs::create_dir(fixture.0.join("空目录")).unwrap();
@@ -4378,7 +4522,7 @@ mod tests {
                     parent: 0,
                     attributes: if group == 3 { ATTR_DIRECTORY } else { 0 },
                     size: 0,
-                    modified: i as u64,
+                    modified: i as u32,
                 }
             })
             .collect();
@@ -4473,7 +4617,8 @@ mod tests {
         let mut index = scan(&options);
         let old_len = index.names.len();
         let prepared = index.prepare_hibernation().unwrap();
-        assert!(prepared < old_len as u64);
+        // Fresh builds already intern once; a second preparation is idempotent.
+        assert!(prepared <= old_len as u64);
         let database = fixture.0.join("hibernation.db");
         let load = || {
             Index::load_hibernation(
@@ -4602,6 +4747,7 @@ mod tests {
         }];
         let result = Index::from_components(
             entries,
+            Vec::new(),
             vec![0xff],
             vec!["C:\\".to_owned()],
             IndexStats {
@@ -4887,7 +5033,7 @@ mod tests {
                 name_len: name.len() as u32,
                 parent: id % 2,
                 attributes: 0,
-                size: u64::from(id),
+                size: id,
                 modified: 1_700_000_000,
             });
             names.push_str(&name);
@@ -5904,5 +6050,44 @@ mod tests {
         assert_eq!(index.entries[first_id].size, 7);
         assert_eq!(index.entries[second_id].size, 7);
         assert_eq!(index.stats.files, 2);
+    }
+
+    #[test]
+    fn compact_entry_round_trips_large_size_through_the_wire_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut index = Index::empty();
+        let parent = index
+            .add_directory(r"C:\big".to_owned(), &mut ChangeImpact::Unknown)
+            .unwrap();
+        let big_size = u64::from(u32::MAX) + 12_345;
+        index
+            .push("zzz-big.bin", parent, 0, big_size, 1_700_000_123)
+            .unwrap();
+        index
+            .push("aaa-small.txt", parent, 0, 123, 1_700_000_124)
+            .unwrap();
+        index.sort_for_incremental();
+        let big_id = index
+            .entries
+            .iter()
+            .position(|entry| entry.size == BIG_SIZE_SENTINEL)
+            .unwrap();
+        assert_eq!(big_id, 1, "the big row sorts after aaa-small.txt");
+        assert_eq!(index.entry_size(big_id), big_size);
+        assert_eq!(index.entries[0].size, 123);
+        assert_eq!(index.entries[big_id].modified, 1_700_000_123);
+
+        let path = directory.path().join("index.db");
+        index.save(&path).unwrap();
+        let loaded = Index::load(&path).unwrap();
+        assert_eq!(loaded.entry_size(big_id), big_size);
+        assert_eq!(loaded.entry_size(0), 123);
+        assert_eq!(loaded.entries[big_id].modified, 1_700_000_123);
+        assert_eq!(loaded.entries[big_id].size, BIG_SIZE_SENTINEL);
+
+        let options = crate::query::SearchOptions::default();
+        let result = crate::query::search(&loaded, "size:>4gb", &options, 10).unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.ids.as_slice(), &[big_id as u32]);
     }
 }

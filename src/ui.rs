@@ -5196,8 +5196,8 @@ pub(crate) fn result_cell_text(
         1 => index.parent_path(id).to_owned(),
         2 if applications => "应用程序".into(),
         2 if entry.attributes & 0x10 != 0 => "目录".into(),
-        2 => format_size(entry.size),
-        3 => format_utc(entry.modified),
+        2 => format_size(index.entry_size(id)),
+        3 => format_utc(u64::from(entry.modified)),
         _ => return None,
     })
 }

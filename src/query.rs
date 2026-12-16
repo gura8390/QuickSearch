@@ -1019,9 +1019,11 @@ impl Candidate<'_> {
                 }
                 Term::Size(range) => {
                     self.index.entries[self.id].attributes & DIRECTORY == 0
-                        && range.matches(self.index.entries[self.id].size)
+            && range.matches(self.index.entry_size(self.id))
                 }
-                Term::Modified(range) => range.matches(self.index.entries[self.id].modified),
+        Term::Modified(range) => {
+            range.matches(u64::from(self.index.entries[self.id].modified))
+        }
                 Term::ParentMatches(parents) => {
                     parents[self.index.entries[self.id].parent as usize]
                 }
@@ -1247,7 +1249,7 @@ fn compare_ids(index: &Index, names: &str, left: u32, right: u32, sort: SortOrde
         SortOrder::Path => path_chars(index, names, a)
             .flat_map(char::to_lowercase)
             .cmp(path_chars(index, names, b).flat_map(char::to_lowercase)),
-        SortOrder::Size => index.entries[a].size.cmp(&index.entries[b].size),
+        SortOrder::Size => index.entry_size(a).cmp(&index.entry_size(b)),
         SortOrder::Modified => index.entries[a].modified.cmp(&index.entries[b].modified),
     };
     ordering
@@ -1652,8 +1654,8 @@ fn refresh_matching_rows<'a>(
                 index.parent_path(id),
                 index.name(id),
                 entry.attributes,
-                entry.size,
-                entry.modified,
+                index.entry_size(id),
+                u64::from(entry.modified),
             ));
         }
     }
@@ -2816,7 +2818,7 @@ mod tests {
     fn exact_parent_scope_preserves_unicode_aliases_live_entries_and_sorting() {
         use crate::engine::Entry;
 
-        fn entry(names: &mut String, name: &str, parent: u32, attributes: u32, size: u64) -> Entry {
+        fn entry(names: &mut String, name: &str, parent: u32, attributes: u32, size: u32) -> Entry {
             let name_start = names.len() as u32;
             names.push_str(name);
             Entry {
@@ -3227,7 +3229,7 @@ mod tests {
                     attributes,
                     size,
                     modified: if name == "original.txt" {
-                        original_seconds
+                        original_seconds as u32
                     } else {
                         1
                     },
@@ -3290,7 +3292,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                index.entries[original_id].size,
+                index.entry_size(original_id),
                 b"changed metadata".len() as u64
             );
             let metadata = assert_matches_reference(&index, "", &options, usize::MAX);
@@ -3635,8 +3637,8 @@ mod tests {
                     name_len: spelling.len() as u32,
                     parent,
                     attributes: 0,
-                    size: (id % 3) as u64,
-                    modified: (id % 5) as u64,
+                    size: (id % 3) as u32,
+                    modified: (id % 5) as u32,
                 });
                 names.push_str(spelling);
             }
@@ -3742,8 +3744,8 @@ mod tests {
                     name_len: len,
                     parent,
                     attributes: 0,
-                    size: (id % 7) as u64,
-                    modified: (id % 11) as u64,
+                    size: (id % 7) as u32,
+                    modified: (id % 11) as u32,
                 }
             })
             .collect();

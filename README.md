@@ -1,10 +1,18 @@
-# 极搜 1.14.0-p1
+# 极搜 1.14.0-p2
 
 极搜（QuickSearch）是独立实现的 Rust Windows 文件搜索工具，支持前后台分级休眠和按需加载，也支持极速搜索、自然语言/优先级排序、中文小鹤双拼与首字母检索、分类筛选、设置持久化、文件操作及完整系统无障碍。原版 Everything 的封存策略继续有效。
 
-> 当前 `main` 分支即为正式版（最新 Release：`v1.14.0-p1`）；原旧版普通版分支与旧 Release 已移除。澄明原生工具风界面重构试验位于技术分支 `clear-1.1.5`。
+> 当前 `main` 分支即为正式版（最新 Release：`v1.14.0-p2`）；原旧版普通版分支与旧 Release 已移除。澄明原生工具风界面重构试验位于技术分支 `clear-1.1.5`。
 
-## 1.14.0-p1 更新要点
+## 1.14.0-p2 更新要点
+
+- 查询引擎条目 `Entry` 从 32 B 压缩到 24 B：文件大小使用 32 位内联值（≥4 GiB 条目进入旁表），修改时间使用 32 位秒，内存中的索引更小。
+- 构建完成后立即对名称池去重；发布构建默认不保留名称前缀排序缓存，查询线程默认上限由 24 降为 8。
+- NTFS MFT 扫描读取 `$MFT::$BITMAP` 跳过空闲记录；新增隔离索引基准脚本 `scripts/benchmark-query-memory.py`。
+- 性能实测：279 万条目下，加载后 Working Set 由 167.9 MiB 降至 145.8 MiB，查询后由 215.0 MiB 降至 169.5 MiB，CPU 时间下降约 38%；检索延迟/吞吐变化见 `BENCHMARK.md` 第 7 节。
+- 新增竞品对比与改进记录 `COMPETITORS.md`。
+
+### 1.14.0-p1 更新要点
 
 - 跳过缺失或不可访问的索引根目录，避免单个无效路径阻断整体索引。
 - 开机自启动统一通过 Windows 启动文件夹（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\极搜.lnk`）管理，不再写入注册表。
@@ -51,9 +59,9 @@
 
 ## 构建和分支说明
 
-- **正式版分支**：`main`，当前正式发布版本 `1.14.0-p1`（Tag：`v1.14.0-p1`）。
+- **正式版分支**：`main`，当前正式发布版本 `1.14.0-p2`（Tag：`v1.14.0-p2`）。
 - **技术分支**：`clear-1.1.5`（澄明原生工具风 Rust + `egui` 界面重构技术分支，含已知缺陷说明）。
 - 使用 `scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build` 构建；Windows SDK 和 MSVC 配置沿用本地现有脚本。
-- 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`，实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
+- 生命周期和资源验收脚本为 `verify-preview-lifecycle.ps1` 与 `benchmark-preview-lifecycle.py`；隔离索引的查询延迟、内存与 CPU 实测使用 `scripts/benchmark-query-memory.py`（结果口径见 `BENCHMARK.md` 第 7 节）。实际 GUI 入口通过 UI Automation 测试，系统资源测量单列。极搜的隔离 Contract 测试可加 `-ExerciseSystem` 验证最小化、错误提示和登录启动注册，测试后恢复原注册值。
 
 本版没有用清空工作集来冒充释放私有提交，也没有直接将旧变长数据库强转为内存映射结构。内存映射的取舍见架构研究文档；本次主机制是退出整个搜索进程，释放其索引、缓存、线程及分配器资源。

@@ -177,7 +177,7 @@ pub fn run(
                 response["ids"] = serde_json::json!(result.ids);
             }
             if request["metadata"].as_bool() == Some(true) {
-                response["metadata"]=serde_json::json!(result.ids.iter().map(|id|{let entry=&index.entries()[*id as usize];serde_json::json!({"size":entry.size,"modified":entry.modified,"directory":entry.attributes&0x10!=0})}).collect::<Vec<_>>());
+                response["metadata"]=serde_json::json!(result.ids.iter().map(|id|{let entry=&index.entries()[*id as usize];serde_json::json!({"size":index.entry_size(*id as usize),"modified":entry.modified,"directory":entry.attributes&0x10!=0})}).collect::<Vec<_>>());
             }
             if request["parallel_state"].as_bool() == Some(true) {
                 response["parallel_state"] = serde_json::json!(query::benchmark_parallel_state());
