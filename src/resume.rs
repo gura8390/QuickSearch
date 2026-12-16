@@ -1518,7 +1518,10 @@ fn open_snapshot(path: &Path) -> Result<(File, DatabaseFingerprint)> {
     );
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    ensure!(&magic == b"WWSSIDX1", "恢复索引格式无效");
+    ensure!(
+        &magic == b"WWSSIDX1" || &magic == b"WWSSIDX2",
+        "恢复索引格式无效"
+    );
     file.seek(SeekFrom::End(-8))?;
     let mut tail = [0; 8];
     file.read_exact(&mut tail)?;

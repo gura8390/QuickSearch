@@ -19,6 +19,9 @@ pub(crate) const ATTR_APPLICATION_ENTRY: u16 = 0x4000;
 pub const ATTR_DELETED: u16 = 0x8000;
 const ATTR_RAW_MASK: u16 = 0x3fff;
 const MAGIC: &[u8; 8] = b"WWSSIDX1";
+// Compact wire format: names/directories are followed by 20-byte Entry rows
+// and an explicit large-size side table. Old WWSSIDX1 files remain readable.
+const COMPACT_MAGIC: &[u8; 8] = b"WWSSIDX2";
 // Bump if the complete natural-name order or the encoding changes.
 const WAKE_NATURAL_ORDER_MAGIC: &[u8; 8] = b"JNAME003";
 const WAKE_PRIORITY_ORDER_MAGIC: &[u8; 8] = b"JPRIO001";
@@ -63,6 +66,7 @@ pub(crate) fn entry_attributes(raw: u32) -> u16 {
         }
 }
 
+#[cfg(test)]
 pub(crate) fn entry_attributes_u32(attributes: u16) -> u32 {
     u32::from(attributes & ATTR_RAW_MASK)
         | if attributes & ATTR_APPLICATION_ENTRY != 0 {
@@ -2518,7 +2522,7 @@ impl Index {
                 .open(&temporary)
                 .context("无法创建临时索引文件")?;
             let mut out = HashedWriter::new(BufWriter::with_capacity(1024 * 1024, file));
-            out.write_all(MAGIC)?;
+            out.write_all(COMPACT_MAGIC)?;
             for value in [
                 self.entries.len() as u64,
                 self.names.len() as u64,
@@ -2530,11 +2534,16 @@ impl Index {
             ] {
                 out.write_all(&value.to_le_bytes())?;
             }
+            out.write_all(&(self.big_sizes.len() as u64).to_le_bytes())?;
+            for &(id, size) in &self.big_sizes {
+                out.write_all(&id.to_le_bytes())?;
+                out.write_all(&size.to_le_bytes())?;
+            }
             out.write_all(self.names.as_bytes())?;
             self.directories.write_to(&mut out)?;
             let mut actual_files = 0u64;
             let mut actual_folders = 0u64;
-            for (id, item) in self.entries.iter().enumerate() {
+            for item in &self.entries {
                 if item.attributes & ATTR_DELETED == 0 {
                     if item.is_dir() {
                         actual_folders += 1;
@@ -2542,16 +2551,11 @@ impl Index {
                         actual_files += 1;
                     }
                 }
-                for value in [
-                    item.name_start,
-                    u32::from(item.name_len),
-                    item.parent,
-                    entry_attributes_u32(item.attributes),
-                ] {
+                for value in [item.name_start, item.parent, item.size, item.modified] {
                     out.write_all(&value.to_le_bytes())?;
                 }
-                out.write_all(&self.entry_size(id).to_le_bytes())?;
-                out.write_all(&u64::from(item.modified).to_le_bytes())?;
+                out.write_all(&item.name_len.to_le_bytes())?;
+                out.write_all(&item.attributes.to_le_bytes())?;
             }
             ensure!(
                 actual_files == self.stats.files && actual_folders == self.stats.folders,
@@ -2614,7 +2618,11 @@ impl Index {
         input.hash_inline = !parallel_checksum;
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        ensure!(&magic == MAGIC, "索引格式或版本不受支持");
+        let legacy = &magic == MAGIC;
+        ensure!(
+            legacy || &magic == COMPACT_MAGIC,
+            "索引格式或版本不受支持"
+        );
         let count = input.u64()?;
         let names_len = input.u64()?;
         let directory_count = input.u64()?;
@@ -2628,11 +2636,46 @@ impl Index {
                 && directory_count <= u32::MAX as u64,
             "索引容量字段无效"
         );
+        let mut big_sizes: Vec<(u32, u64)> = Vec::new();
+        let big_count = if legacy {
+            0
+        } else {
+            let big_count = input.u64()?;
+            ensure!(big_count <= count, "索引大文件表长度无效");
+            big_sizes
+                .try_reserve_exact(big_count as usize)
+                .context("内存不足，无法读取索引大文件表")?;
+            let mut previous = None;
+            for _ in 0..big_count {
+                let mut id_bytes = [0u8; 4];
+                input.read_exact(&mut id_bytes)?;
+                let id = u32::from_le_bytes(id_bytes);
+                let size = input.u64()?;
+                ensure!(
+                    previous.is_none_or(|previous| id > previous)
+                        && u64::from(id) < count
+                        && size >= u64::from(BIG_SIZE_SENTINEL),
+                    "索引大文件表条目无效"
+                );
+                previous = Some(id);
+                big_sizes.push((id, size));
+            }
+            big_count
+        };
         let minimum = count
-            .checked_mul(32)
+            .checked_mul(if legacy { 32 } else { 20 })
             .and_then(|x| x.checked_add(names_len))
             .and_then(|x| x.checked_add(directory_count.checked_mul(4)?))
             .and_then(|x| x.checked_add(72))
+            .and_then(|x| {
+                if legacy {
+                    Some(x)
+                } else {
+                    big_count
+                        .checked_mul(12)
+                        .and_then(|bytes| x.checked_add(8).and_then(|x| x.checked_add(bytes)))
+                }
+            })
             .context("索引容量溢出")?;
         ensure!(
             minimum <= length && directory_count <= count.saturating_add(4096),
@@ -2705,8 +2748,7 @@ impl Index {
             .context("内存不足，无法加载文件索引")?;
         let mut actual_files = 0;
         let mut actual_folders = 0;
-        let mut big_sizes: Vec<(u32, u64)> = Vec::new();
-        let accept_entry = |item: Entry, size64: u64| {
+        let mut accept_entry = |item: Entry, size64: Option<u64>| {
             let start = item.name_start as usize;
             let end = start
                 .checked_add(item.name_len as usize)
@@ -2741,7 +2783,9 @@ impl Index {
                     actual_files += 1;
                 }
             }
-            if item.size == BIG_SIZE_SENTINEL {
+            if item.size == BIG_SIZE_SENTINEL
+                && let Some(size64) = size64
+            {
                 big_sizes.push((entries.len() as u32, size64));
             }
             entries.push(item);
@@ -2772,7 +2816,15 @@ impl Index {
                 })
                 .flatten();
             let entries_started = refresh_trace_started();
-            let checked = read_wire_entries(&mut input, count as usize, accept_entry);
+            let checked = if legacy {
+                read_wire_entries(&mut input, count as usize, |item, size| {
+                    accept_entry(item, Some(size))
+                })
+            } else {
+                read_wire_entries_compact(&mut input, count as usize, |item| {
+                    accept_entry(item, None)
+                })
+            };
             refresh_trace(
                 "snapshot_entry_decode",
                 None,
@@ -2784,6 +2836,20 @@ impl Index {
                 .and_then(Result::ok);
             checked.map(|()| lookup)
         })?;
+        ensure!(
+            big_sizes.iter().all(|&(id, _)| entries
+                .get(id as usize)
+                .is_some_and(|entry| entry.size == BIG_SIZE_SENTINEL)),
+            "索引大文件表与条目不符"
+        );
+        let sentinel_count = entries
+            .iter()
+            .filter(|entry| entry.size == BIG_SIZE_SENTINEL)
+            .count() as u64;
+        ensure!(
+            sentinel_count == big_sizes.len() as u64,
+            "索引大文件表未覆盖全部大文件"
+        );
         let checksum = match checksum_worker {
             Some(worker) => worker
                 .join()
@@ -3856,6 +3922,47 @@ fn read_wire_entries<R: Read>(
                 modified: entry_time_u32(modified),
             };
             accept(item, size)?;
+        }
+        remaining -= records;
+    }
+    Ok(())
+}
+
+// Compact WWSSIDX2 rows are exactly the in-memory Entry layout: four u32
+// values followed by name_len and attributes as u16. Large sizes use the
+// u32::MAX sentinel and are supplied by the side table after all rows.
+fn read_wire_entries_compact<R: Read>(
+    input: &mut HashedReader<R>,
+    count: usize,
+    mut accept: impl FnMut(Entry) -> Result<()>,
+) -> Result<()> {
+    const WIRE_BYTES: usize = 20;
+    const BATCH_RECORDS: usize = 4096;
+    let batch_records = count.min(BATCH_RECORDS);
+    let capacity = batch_records
+        .checked_mul(WIRE_BYTES)
+        .context("索引记录缓冲长度溢出")?;
+    let mut wire = Vec::new();
+    wire.try_reserve_exact(capacity)
+        .context("内存不足，无法准备索引记录读取缓冲")?;
+    wire.resize(capacity, 0u8);
+    let mut remaining = count;
+    while remaining != 0 {
+        let records = remaining.min(BATCH_RECORDS);
+        let bytes = records * WIRE_BYTES;
+        input
+            .read_exact(&mut wire[..bytes])
+            .context("索引记录块读取失败")?;
+        for record in wire[..bytes].chunks_exact(WIRE_BYTES) {
+            let item = Entry {
+                name_start: u32::from_le_bytes(record[0..4].try_into().expect("固定4字节字段")),
+                parent: u32::from_le_bytes(record[4..8].try_into().expect("固定4字节字段")),
+                size: u32::from_le_bytes(record[8..12].try_into().expect("固定4字节字段")),
+                modified: u32::from_le_bytes(record[12..16].try_into().expect("固定4字节字段")),
+                name_len: u16::from_le_bytes(record[16..18].try_into().expect("固定2字节字段")),
+                attributes: u16::from_le_bytes(record[18..20].try_into().expect("固定2字节字段")),
+            };
+            accept(item)?;
         }
         remaining -= records;
     }

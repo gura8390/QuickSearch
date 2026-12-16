@@ -212,8 +212,8 @@ fn persisted_bad_utf8_and_corrupted_entries_are_chinese_errors() {
     let database = temporary.path().join("bad-utf8.db");
     index.save(&database).unwrap();
     let mut bytes = std::fs::read(&database).unwrap();
-    assert_eq!(&bytes[..8], b"WWSSIDX1");
-    bytes[64] = 0xff; // First byte of the encoded filename arena.
+    assert_eq!(&bytes[..8], b"WWSSIDX2");
+    bytes[72] = 0xff; // First byte of the encoded filename arena (after the empty big table).
     let checksum_offset = bytes.len() - 8;
     let checksum = bytes[..checksum_offset]
         .iter()
