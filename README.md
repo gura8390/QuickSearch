@@ -121,6 +121,17 @@ MCP 搜索延迟（P50 / P95，单位 ms，含本地 HTTP 和 JSON 开销）：
 - 测试：`cargo` 单元测试 172 个、主程序单元测试 8 个、集成测试 22 个，共 **202 个全部通过**；`clippy --all-targets -D warnings` 零警告。
 - MCP 端到端：已完成 `initialize`、`tools/list`、搜索、状态读取、设置修改/失败校验、显示窗口、隐藏到托盘、打开设置、宿主配置重载、退出和空闲回收；安装版 p5 的 `--query report` 命中 2599 条。
 
+## 内容搜索评估结论（已决定不做）
+
+2026-12-17 在 `content-search-study` 分支完成了按需内容搜索验证并实测：
+
+- 普通文件名查询、加载内存和磁盘占用没有可测回退。
+- 内容查询明显慢于普通查询：`report content:Windows` P50 69.3 ms、`report content:assembly` P50 60.4 ms、`path:QuickSearch content:README` P50 637.3 ms；15 次内容查询 QPS 4.6，普通查询约 58–64。
+- 广域 `ext:txt content:QuickSearch` 在保护阈值启用前实测约 156.8 秒，命中 163 条。
+- 原因是极搜没有常驻内容索引，内容查询按需打开、读取、解码候选文件；WinShun 等采用独立倒排索引、后台构建和 USN 增量，代价是额外磁盘、构建 CPU 和索引内存。
+
+**最终基调：不做内容搜索，不将研究分支合入 `main`，不建立独立全文索引。** 极搜继续以文件名搜索为主，研究代码只保留在 `content-search-study` 分支。完整数据、限制和结论见 [CONTENT_SEARCH_STUDY.md](CONTENT_SEARCH_STUDY.md)。
+
 ## 数据一致性
 
 轻量进程持续接收系统文件变化，内存队列有4096路径／2MiB的上限。搜索进程处理后确认序号；迟到的通知继续来自同一事件源，不能在一次用户态快照后截断。空闲接收线程等待系统事件，不按固定间隔写入请求。

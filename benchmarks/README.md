@@ -5,6 +5,10 @@
 - `p5-query-v2-1.json`、`p5-query-v2-2.json`、`p5-query-v2-3.json`：`WWSSIDX2`（130,715,411 B）三次查询基准，取中位数。
 - `p5-query-v1-1.json`、`p5-query-v1-2.json`：`WWSSIDX1`（164,198,039 B）两次对照查询基准。
 - `p5-mcp.json`：MCP 服务 20 轮 × 9 条查询、首次加载和空闲回收数据。
+- `content-study-normal-1.json`、`content-study-normal-2.json`：内容搜索研究分支的普通查询对照（两次）。
+- `content-study-content.json`：内容搜索研究分支 5 轮内容查询（`report content:Windows`、`report content:assembly`、`path:QuickSearch content:README`）。
+
+内容搜索研究已完成并决定不纳入产品，详见仓库根目录 `CONTENT_SEARCH_STUDY.md`；`main` 不包含内容搜索代码。
 
 复现命令：
 
