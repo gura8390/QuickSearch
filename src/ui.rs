@@ -160,6 +160,7 @@ const SC_HIDE_TO_TRAY: usize = 0x1a00;
 const SC_DEFAULT_SORT: usize = 0x1a10;
 const MAIN_MARGIN: i32 = 20;
 const SS_RIGHT: u32 = 0x0002;
+const SS_CENTERIMAGE: u32 = 0x0200;
 const MIN_MAIN_WIDTH: i32 = 800;
 const MIN_MAIN_HEIGHT: i32 = 550;
 
@@ -1497,7 +1498,7 @@ impl App {
                     id,
                 );
             }
-            self.child(self.hwnd, "STATIC", &self.status, 0, STATUS);
+            self.child(self.hwnd, "STATIC", &self.status, SS_CENTERIMAGE, STATUS);
             self.child(self.hwnd, "STATIC", "Ctrl+F 搜索", SS_RIGHT, KEYBOARD_HINT);
             let system_menu = GetSystemMenu(self.hwnd, 0);
             AppendMenuW(system_menu, MF_SEPARATOR, 0, null());
@@ -1739,9 +1740,9 @@ impl App {
             move_to(
                 QUERY,
                 margin + p(4),
-                p(20),
+                p(26),
                 query_width - p(8),
-                p(34),
+                p(28),
             );
             move_to(SEARCH, width - margin - search_width, p(16), search_width, p(42));
 
@@ -1763,7 +1764,7 @@ impl App {
             let tools_width = tools.iter().map(|(_, w)| p(*w)).sum::<i32>() + p(6) * 4;
             let mut tool_left = width - margin - tools_width;
             let status_width = (tool_left - margin - p(12)).max(p(120));
-            move_to(STATUS, margin, p(109), status_width, p(44));
+            move_to(STATUS, margin, p(111), status_width, p(32));
             for (id, tool_width) in tools {
                 move_to(id, tool_left, p(111), p(tool_width), p(32));
                 tool_left += p(tool_width) + p(6);
@@ -2545,20 +2546,8 @@ impl App {
         }
     }
     unsafe fn show_result_status(&mut self, status: ResultStatus) {
-        let index = status.counts.map_or_else(
-            || "索引状态正在更新".to_owned(),
-            |counts| {
-                if self.displayed_category.applications() {
-                    return format!("应用入口 {} 项", counts.entries);
-                }
-                format!(
-                    "索引 {} 项 · 累计读取失败 {} 次",
-                    counts.entries, counts.errors
-                )
-            },
-        );
         unsafe {
-            self.notice(format!("{}{}{}", status.prefix, index, status.suffix));
+            self.notice(format!("{}{}", status.prefix, status.suffix));
         }
         self.result_status = Some(status);
     }
@@ -3882,15 +3871,12 @@ impl App {
                             };
                             unsafe {
                                 let truncated = if result.total > self.ids.len() {
-                                    format!(" · 仅显示前 {} 项", self.ids.len())
+                                    format!(" · 显示 {} 项", self.ids.len())
                                 } else {
                                     String::new()
                                 };
                                 self.show_result_status(ResultStatus {
-                                    prefix: format!(
-                                        "找到 {} 项 · 搜索 {:.2} 毫秒 · ",
-                                        result.total, result.elapsed_ms
-                                    ),
+                                    prefix: format!("找到 {} 项", result.total),
                                     suffix: format!(
                                         "{scanning}{warning}{selection_warning}{truncated}"
                                     ),
