@@ -204,7 +204,10 @@ const DEFAULT_SORT_PRIORITY: u16 = 2014;
 const DEFAULT_SORT_NATURAL: u16 = 2015;
 const UI_MOTION: u16 = 2016;
 const DEFAULT_SORT_LABEL: u16 = 2115;
-const LIMIT: usize = usize::MAX;
+// Windows ListView allocates per-item state even in owner-data mode. Feeding
+// it millions of rows makes the UI stop painting and balloon memory; keep the
+// displayed prefix bounded while the engine still reports the exact total.
+const LIMIT: usize = 10_000;
 static TRACE_FILE: OnceLock<PathBuf> = OnceLock::new();
 static TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static TRACE_CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -3547,12 +3550,19 @@ impl App {
                                 ""
                             };
                             unsafe {
+                                let truncated = if result.total > self.ids.len() {
+                                    format!(" · 仅显示前 {} 项", self.ids.len())
+                                } else {
+                                    String::new()
+                                };
                                 self.show_result_status(ResultStatus {
                                     prefix: format!(
                                         "找到 {} 项 · 搜索 {:.2} 毫秒 · ",
                                         result.total, result.elapsed_ms
                                     ),
-                                    suffix: format!("{scanning}{warning}{selection_warning}"),
+                                    suffix: format!(
+                                        "{scanning}{warning}{selection_warning}{truncated}"
+                                    ),
                                     counts: index_counts,
                                 });
                             }
