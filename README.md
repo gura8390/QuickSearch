@@ -187,7 +187,7 @@ MCP 搜索延迟（P50 / P95，单位 ms，含本地 HTTP 和 JSON 开销）：
 ## 构建和分支说明
 
 - **正式版分支**：`main`，当前正式发布版本 `1.14.0-p7`（Tag：`v1.14.0-p7`）。
-- **技术分支**：`clear-1.1.5`（澄明原生工具风 Rust + `egui` 界面重构技术分支，含已知缺陷说明）。
+- **预览版技术分支**：`preview/预览版`，当前版本 `1.14.0-preview-p3`，基于正式版 `1.14.0-p7`，只调整界面布局与视觉（说明见 `PREVIEW_UI.md`）。
 - 使用 `scripts/build.ps1 -Task clippy`、`-Task test`、`-Task build` 构建；Windows SDK 和 MSVC 配置沿用本地现有脚本。
 - 发布打包使用 `scripts/package-release.ps1`，生成 `.build\package\极搜-<版本>-windows-x64.zip` 与 SHA256 校验文件。
 - 本地替换使用 `scripts/update-local-install.ps1`：复制新版本、刷新桌面/开始菜单/任务栏固定项/启动文件夹快捷方式，并可选择停止旧进程、启动新托盘宿主。
