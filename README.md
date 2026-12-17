@@ -132,6 +132,8 @@ MCP 搜索延迟（P50 / P95，单位 ms，含本地 HTTP 和 JSON 开销）：
 
 **最终基调：不做内容搜索，不将研究分支合入 `main`，不建立独立全文索引。** 极搜继续以文件名搜索为主，研究代码只保留在 `content-search-study` 分支。完整数据、限制和结论见 [CONTENT_SEARCH_STUDY.md](CONTENT_SEARCH_STUDY.md)。
 
+当前性能与竞品对比见 [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md)。
+
 ## 数据一致性
 
 轻量进程持续接收系统文件变化，内存队列有4096路径／2MiB的上限。搜索进程处理后确认序号；迟到的通知继续来自同一事件源，不能在一次用户态快照后截断。空闲接收线程等待系统事件，不按固定间隔写入请求。

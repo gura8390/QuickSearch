@@ -3,6 +3,7 @@
 > 调研日期：2026-12-17
 > 对象：本地 `D:\codex\01-桌面工具\QuickSearch`（`main`，1.14.0-p1）与 GitHub `gura8390/QuickSearch`
 > 范围：只做调研与方案，不改代码。竞品数据来自其公开文档、Release、源码与本机运行日志。
+> 注：本文主体基于 p1；当前 1.14.0-p5 的性能与竞品对比请看 [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md)。
 
 ## 0. 先说结论
 
