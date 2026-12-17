@@ -22,6 +22,10 @@ const MAGIC: &[u8; 8] = b"WWSSIDX1";
 // Compact wire format: names/directories are followed by 20-byte Entry rows
 // and an explicit large-size side table. Old WWSSIDX1 files remain readable.
 const COMPACT_MAGIC: &[u8; 8] = b"WWSSIDX2";
+// High bit of the following big-size count marks a canonical (deduplicated)
+// name arena. It is not a count bit; older readers never see it because it is
+// only written for newly saved V2 files and masked on read.
+const BIG_COUNT_NAMES_DEDUPED: u64 = 1 << 63;
 // Bump if the complete natural-name order or the encoding changes.
 const WAKE_NATURAL_ORDER_MAGIC: &[u8; 8] = b"JNAME003";
 const WAKE_PRIORITY_ORDER_MAGIC: &[u8; 8] = b"JPRIO001";
@@ -279,6 +283,7 @@ pub struct Index {
     // UTF-8 is guaranteed by the type; entry offsets and lengths remain byte based.
     pub(crate) names: String,
     pub(crate) directories: DirectoryPool,
+    names_deduped: bool,
     pub stats: IndexStats,
     incremental: IncrementalState,
     diagnostics: Vec<IndexDiagnostic>,
@@ -447,6 +452,7 @@ impl Index {
             big_sizes: Vec::new(),
             names: String::new(),
             directories: DirectoryPool::new(),
+            names_deduped: true,
             stats: IndexStats::default(),
             incremental: IncrementalState::default(),
             diagnostics: Vec::new(),
@@ -569,6 +575,7 @@ impl Index {
             big_sizes,
             names,
             directories: DirectoryPool::from_strings(directories)?,
+            names_deduped: false,
             stats,
             incremental: IncrementalState::default(),
             diagnostics: Vec::new(),
@@ -607,6 +614,7 @@ impl Index {
             big_sizes,
             names,
             directories,
+            names_deduped: _,
             stats,
             incremental,
             diagnostics,
@@ -629,6 +637,7 @@ impl Index {
             .try_reserve_exact(names.len())
             .context("无法预留合并名称缓冲")?;
         self.names.push_str(&names);
+        self.names_deduped = false;
         drop(names);
         self.directories.extend(&directories)?;
         self.entries
@@ -1417,6 +1426,7 @@ impl Index {
         });
         self.set_entry_size(id, size);
         self.names.push_str(name);
+        self.names_deduped = false;
         self.append_name_prefix(name, attributes);
         self.append_name_gram(name, parent);
         self.name_order
@@ -1499,6 +1509,68 @@ impl Index {
         };
         let arena = self.names.as_bytes();
         if !self.big_sizes.is_empty() {
+            // Only a few entries are larger than 4 GiB. Sort the entries in
+            // place and move those few full-size records by their identity,
+            // instead of draining every entry into a temporary (Entry, size)
+            // vector. That temporary vector dominated the load peak.
+            let mut full_sizes = HashMap::with_capacity(self.big_sizes.len());
+            let mut identifiable = true;
+            for &(id, size) in &self.big_sizes {
+                let Some(entry) = self.entries.get(id as usize) else {
+                    identifiable = false;
+                    break;
+                };
+                let key = (
+                    entry.name_start,
+                    entry.name_len,
+                    entry.parent,
+                    entry.modified,
+                    entry.attributes,
+                );
+                if full_sizes.insert(key, size).is_some() {
+                    identifiable = false;
+                    break;
+                }
+            }
+            if identifiable {
+                self.entries.sort_unstable_by(|left, right| {
+                    left.parent.cmp(&right.parent).then_with(|| {
+                        let left_name = &arena[left.name_start as usize
+                            ..left.name_start as usize + left.name_len as usize];
+                        let right_name = &arena[right.name_start as usize
+                            ..right.name_start as usize + right.name_len as usize];
+                        left_name.cmp(right_name)
+                    })
+                });
+                let mut big_sizes = Vec::with_capacity(self.big_sizes.len());
+                for (id, entry) in self.entries.iter().enumerate() {
+                    if entry.size != BIG_SIZE_SENTINEL {
+                        continue;
+                    }
+                    let key = (
+                        entry.name_start,
+                        entry.name_len,
+                        entry.parent,
+                        entry.modified,
+                        entry.attributes,
+                    );
+                    let size = full_sizes
+                        .remove(&key)
+                        .expect("大文件条目标识在排序后必须仍存在");
+                    big_sizes.push((id as u32, size));
+                }
+                debug_assert!(full_sizes.is_empty());
+                self.big_sizes = big_sizes;
+                self.incremental.sorted_len = self.entries.len();
+                self.incremental.deleted_count = self
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.attributes & ATTR_DELETED != 0)
+                    .count();
+                self.incremental.original_names.clear();
+                self.incremental.delta_lookup.clear();
+                return;
+            }
             // Entry ids are stable result identities, but sorting reorders the
             // array. Preserve the full sizes of >4 GiB entries while their
             // compact rows move to new positions.
@@ -1719,6 +1791,7 @@ impl Index {
         entry.name_start = self.names.len() as u32;
         entry.name_len = u16::try_from(name.len()).context("文件名超过容量上限")?;
         self.names.push_str(name);
+        self.names_deduped = false;
         if let Some(Some(keys)) = self.name_prefixes.get_mut() {
             keys[id] = crate::query::name_prefix_key(name, entry.attributes);
         }
@@ -2451,6 +2524,7 @@ impl Index {
         self.entries = entries;
         self.big_sizes = big_sizes;
         self.names = names;
+        self.names_deduped = false;
         self.incremental.interned_name_bytes = None;
         self.sort_for_incremental();
     }
@@ -2493,6 +2567,7 @@ impl Index {
         {
             self.names = names;
         }
+        self.names_deduped = true;
         self.incremental.interned_name_bytes = Some(self.names.len());
         Ok(())
     }
@@ -2534,7 +2609,13 @@ impl Index {
             ] {
                 out.write_all(&value.to_le_bytes())?;
             }
-            out.write_all(&(self.big_sizes.len() as u64).to_le_bytes())?;
+            let big_count = self.big_sizes.len() as u64
+                | if self.names_deduped {
+                    BIG_COUNT_NAMES_DEDUPED
+                } else {
+                    0
+                };
+            out.write_all(&big_count.to_le_bytes())?;
             for &(id, size) in &self.big_sizes {
                 out.write_all(&id.to_le_bytes())?;
                 out.write_all(&size.to_le_bytes())?;
@@ -2637,10 +2718,13 @@ impl Index {
             "索引容量字段无效"
         );
         let mut big_sizes: Vec<(u32, u64)> = Vec::new();
+        let mut names_deduped = false;
         let big_count = if legacy {
             0
         } else {
-            let big_count = input.u64()?;
+            let raw_big_count = input.u64()?;
+            names_deduped = raw_big_count & BIG_COUNT_NAMES_DEDUPED != 0;
+            let big_count = raw_big_count & !BIG_COUNT_NAMES_DEDUPED;
             ensure!(big_count <= count, "索引大文件表长度无效");
             big_sizes
                 .try_reserve_exact(big_count as usize)
@@ -2882,6 +2966,7 @@ impl Index {
             big_sizes,
             names,
             directories,
+            names_deduped,
             stats: IndexStats {
                 files,
                 folders,
@@ -2921,7 +3006,14 @@ impl Index {
             // NTFS reconstruction has finished. Allocation failure keeps every
             // entry and name offset intact and leaves the snapshot usable.
             let intern_started = refresh_trace_started();
-            let interned = index.intern_names(name_slack).is_ok();
+            let interned = if index.names_deduped {
+                // New compact snapshots record that their name arena is
+                // already canonical, avoiding a second full dedup pass.
+                index.incremental.interned_name_bytes = Some(index.names.len());
+                true
+            } else {
+                index.intern_names(name_slack).is_ok()
+            };
             refresh_trace(
                 "snapshot_name_intern",
                 None,
@@ -4325,6 +4417,29 @@ mod tests {
     }
     fn scan(options: &ScanOptions) -> Index {
         build(options, &AtomicBool::new(false), &|_| {}).unwrap()
+    }
+
+    #[test]
+    fn canonical_name_flag_skips_second_dedup_and_recomputes_after_append() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("a.txt"), b"x").unwrap();
+        let index = scan(&fixture.options());
+        let first_db = fixture.0.join("first.db");
+        index.save(&first_db).unwrap();
+        let mut loaded = Index::load(&first_db).unwrap();
+        assert!(loaded.names_deduped);
+
+        loaded.push("a.txt", 0, 0, 1, 1).unwrap();
+        assert!(!loaded.names_deduped);
+        let duplicate_bytes = loaded.names.len();
+        let second_db = fixture.0.join("second.db");
+        loaded.save(&second_db).unwrap();
+        let reloaded = Index::load(&second_db).unwrap();
+        assert!(reloaded.names_deduped);
+        assert!(
+            reloaded.names.len() < duplicate_bytes,
+            "重复名称应在重新加载时被压缩"
+        );
     }
 
     #[test]
