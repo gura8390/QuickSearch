@@ -1760,7 +1760,7 @@ impl App {
                 check_left += p(check_width) + p(6);
             }
 
-            let tools = [(SORT, 128), (REBUILD, 80), (HELP, 62), (SETTINGS, 56), (EXIT, 56)];
+            let tools = [(SORT, 128), (REBUILD, 80), (HELP, 70), (SETTINGS, 56), (EXIT, 56)];
             let tools_width = tools.iter().map(|(_, w)| p(*w)).sum::<i32>() + p(6) * 4;
             let mut tool_left = width - margin - tools_width;
             let status_width = (tool_left - margin - p(12)).max(p(120));
@@ -5270,10 +5270,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     let style = match header.idFrom as u16 {
                         SEARCH => Some(Button::Primary),
                         OPEN => Some(Button::Outline),
-                        SORT | REBUILD | SETTINGS | FOLDER | COPY | EXIT => {
+                        SORT | REBUILD | HELP | SETTINGS | FOLDER | COPY | EXIT => {
                             Some(Button::Secondary)
                         }
-                        HELP => Some(Button::Link),
                         id => category_for_control(id)
                             .map(|category| Button::Category(category == app.category)),
                     };

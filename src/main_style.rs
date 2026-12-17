@@ -139,7 +139,6 @@ pub(crate) enum Button {
     Primary,
     Outline,
     Secondary,
-    Link,
     Category(bool),
 }
 
@@ -173,11 +172,6 @@ pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: 
             [WHITE, LINE, TEXT],
             [rgb(242, 245, 249), rgb(151, 165, 184), TEXT],
             [rgb(225, 231, 240), rgb(151, 165, 184), TEXT],
-        ],
-        Link => [
-            [TOP, TOP, BLUE],
-            [rgb(242, 245, 249), rgb(242, 245, 249), BLUE],
-            [rgb(225, 231, 240), rgb(225, 231, 240), BLUE],
         ],
         Category(true) => [
             [rgb(225, 236, 253), BLUE, BLUE],
