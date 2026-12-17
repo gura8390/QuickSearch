@@ -136,6 +136,8 @@ const CATEGORY_APPLICATIONS: u16 = 1017;
 const CATEGORY_EXE: u16 = 1018;
 const CATEGORY_FOLDERS: u16 = 1019;
 const CATEGORY_OTHER: u16 = 1020;
+const SORT: u16 = 1021;
+const DETAIL_PANEL: u16 = 1201;
 const CATEGORY_CONTROLS: [(SearchCategory, u16, &str, i32); 5] = [
     (SearchCategory::All, CATEGORY_ALL, "全部", 58),
     (
@@ -148,20 +150,15 @@ const CATEGORY_CONTROLS: [(SearchCategory, u16, &str, i32); 5] = [
     (SearchCategory::Folders, CATEGORY_FOLDERS, "文件夹", 76),
     (SearchCategory::Other, CATEGORY_OTHER, "其他文件", 93),
 ];
-const CATEGORY_LEFT: i32 = 95;
-const CATEGORY_GAP: i32 = 6;
+const CATEGORY_LEFT: i32 = 20;
+const CATEGORY_GAP: i32 = 0;
 const SEARCH_LABEL: u16 = 1102;
 const CATEGORY_LABEL: u16 = 1103;
 const RESULTS_LABEL: u16 = 1104;
 const KEYBOARD_HINT: u16 = 1105;
 const SC_HIDE_TO_TRAY: usize = 0x1a00;
 const SC_DEFAULT_SORT: usize = 0x1a10;
-const COMMAND_BAND: i32 = 135;
-const ACTION_BAND: i32 = 50;
-const STATUS_BAND: i32 = 50;
 const MAIN_MARGIN: i32 = 20;
-const QUERY_LEFT: i32 = 155;
-const COMMAND_BUTTONS_WIDTH: i32 = 324;
 const SS_RIGHT: u32 = 0x0002;
 const MIN_MAIN_WIDTH: i32 = 800;
 const MIN_MAIN_HEIGHT: i32 = 550;
@@ -186,6 +183,7 @@ const MOTION_BUTTONS: [u16; ui_motion::BUTTON_COUNT] = [
     CATEGORY_EXE,
     CATEGORY_FOLDERS,
     CATEGORY_OTHER,
+    SORT,
 ];
 const ROOTS: u16 = 2001;
 const EXCLUDED: u16 = 2002;
@@ -228,6 +226,16 @@ fn copy_label(applications: bool) -> &'static str {
         "复制启动入口"
     } else {
         "复制完整路径"
+    }
+}
+
+fn sort_label(sort: SortOrder) -> &'static str {
+    match sort {
+        SortOrder::Preferred => "排序：优先级",
+        SortOrder::Name => "排序：名称",
+        SortOrder::Path => "排序：路径",
+        SortOrder::Size => "排序：大小",
+        SortOrder::Modified => "排序：修改时间",
     }
 }
 
@@ -1370,6 +1378,13 @@ impl App {
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 SETTINGS,
             );
+            self.child(
+                self.hwnd,
+                "BUTTON",
+                sort_label(self.default_sort()),
+                WS_TABSTOP | BS_PUSHBUTTON as u32,
+                SORT,
+            );
             for (id, label, value) in [
                 (CASE, "区分大小写", self.config.case_sensitive),
                 (MATCH_PATH, "匹配完整路径", self.config.match_path),
@@ -1467,6 +1482,7 @@ impl App {
                     serde_json::json!({"list_hwnd":list as usize,"header_hwnd":header as usize,"header_parent_hwnd":GetParent(header) as usize,"header_control_id":GetDlgCtrlID(header),"list_installed":list_installed,"header_installed":header_installed}),
                 );
             }
+            self.child(self.hwnd, "STATIC", "", 0x000D, DETAIL_PANEL);
             for (id, label) in [
                 (OPEN, "打开"),
                 (FOLDER, "打开所在目录"),
@@ -1632,6 +1648,7 @@ impl App {
                 return;
             }
             self.sort_override = sort_override;
+            set_text(GetDlgItem(self.hwnd, SORT as i32), sort_label(sort));
             trace_note(
                 self.hwnd,
                 "sort_intent_applied",
@@ -1708,53 +1725,82 @@ impl App {
             let width = client.right;
             let height = client.bottom;
             let margin = p(MAIN_MARGIN);
-            let buttons = width - p(COMMAND_BUTTONS_WIDTH);
-            let actions = height - p(ACTION_BAND + STATUS_BAND);
-            let status = height - p(STATUS_BAND);
             let move_to = |id: u16, x, y, w: i32, h: i32| {
                 MoveWindow(GetDlgItem(self.hwnd, id as i32), x, y, w, h, 0);
             };
-            move_to(SEARCH_LABEL, margin, p(26), p(130), p(24));
+
+            // 澄明预览版布局：顶部搜索行、分类/选项行、摘要/工具行，
+            // 下方左侧结果列表、右侧选中项详情与操作。
+            for id in [SEARCH_LABEL, CATEGORY_LABEL, RESULTS_LABEL, KEYBOARD_HINT] {
+                ShowWindow(GetDlgItem(self.hwnd, id as i32), SW_HIDE);
+            }
+            let search_width = p(88);
+            let query_width = width - 2 * margin - p(8) - search_width;
             move_to(
                 QUERY,
-                p(QUERY_LEFT + 7),
-                p(26),
-                buttons - p(QUERY_LEFT + 22),
-                p(24),
+                margin + p(4),
+                p(20),
+                query_width - p(8),
+                p(34),
             );
-            move_to(SEARCH, buttons, p(16), p(96), p(38));
-            move_to(REBUILD, buttons + p(106), p(16), p(110), p(38));
-            move_to(SETTINGS, buttons + p(226), p(16), p(78), p(38));
+            move_to(SEARCH, width - margin - search_width, p(16), search_width, p(42));
 
-            move_to(CATEGORY_LABEL, margin, p(69), p(70), p(23));
-            let mut category_left = CATEGORY_LEFT;
+            let mut category_left = margin;
             for (_, id, _, category_width) in CATEGORY_CONTROLS {
-                move_to(id, p(category_left), p(62), p(category_width), p(31));
-                category_left += category_width + CATEGORY_GAP;
+                let category_width = p(category_width);
+                move_to(id, category_left, p(70), category_width, p(32));
+                category_left += category_width + p(CATEGORY_GAP);
             }
-            move_to(CASE, margin, p(99), p(119), p(28));
-            move_to(MATCH_PATH, p(149), p(99), p(137), p(28));
-            move_to(REGEX, p(296), p(99), p(122), p(28));
-            move_to(HELP, width - p(83), p(98), p(63), p(29));
+            let checks = [(CASE, 110), (MATCH_PATH, 124), (REGEX, 112)];
+            let checks_width = checks.iter().map(|(_, w)| p(*w)).sum::<i32>() + p(12);
+            let mut check_left = (width - margin - checks_width).max(category_left + p(8));
+            for (id, check_width) in checks {
+                move_to(id, check_left, p(72), p(check_width), p(28));
+                check_left += p(check_width) + p(6);
+            }
 
+            let tools = [(SORT, 128), (REBUILD, 80), (HELP, 62), (SETTINGS, 56), (EXIT, 56)];
+            let tools_width = tools.iter().map(|(_, w)| p(*w)).sum::<i32>() + p(6) * 4;
+            let mut tool_left = width - margin - tools_width;
+            let status_width = (tool_left - margin - p(12)).max(p(120));
+            move_to(STATUS, margin, p(109), status_width, p(44));
+            for (id, tool_width) in tools {
+                move_to(id, tool_left, p(111), p(tool_width), p(32));
+                tool_left += p(tool_width) + p(6);
+            }
+
+            let split_top = p(158);
+            let split_bottom = (height - p(16)).max(split_top + p(120));
+            let split_height = split_bottom - split_top;
+            let gap = p(10);
+            let detail_width = p(290).min(((width - 2 * margin - gap) * 36 / 100).max(p(210)));
+            let list_width = (width - 2 * margin - gap - detail_width).max(p(200));
+            let detail_left = width - margin - detail_width;
+            move_to(RESULTS, margin, split_top, list_width, split_height);
+            move_to(DETAIL_PANEL, detail_left, split_top, detail_width, split_height);
             move_to(
-                RESULTS_LABEL,
-                margin,
-                p(COMMAND_BAND + 10),
-                width - 2 * margin,
-                p(29),
+                OPEN,
+                detail_left + p(14),
+                split_bottom - p(14) - p(34) * 3 - p(8) * 2,
+                detail_width - p(28),
+                p(34),
             );
-            let table_top = p(COMMAND_BAND + 46);
-            let table_width = width - 2 * margin;
             move_to(
-                RESULTS,
-                margin,
-                table_top,
-                table_width,
-                actions - table_top - p(12),
+                FOLDER,
+                detail_left + p(14),
+                split_bottom - p(14) - p(34) * 2 - p(8),
+                detail_width - p(28),
+                p(34),
+            );
+            move_to(
+                COPY,
+                detail_left + p(14),
+                split_bottom - p(14) - p(34),
+                detail_width - p(28),
+                p(34),
             );
             let list = GetDlgItem(self.hwnd, RESULTS as i32);
-            let available = table_width - p(20);
+            let available = list_width - p(20);
             let name = available * 29 / 100;
             let size = p(96).max(available * 14 / 100);
             let modified = p(181).max(available * 24 / 100);
@@ -1764,13 +1810,6 @@ impl App {
             {
                 SendMessageW(list, LVM_SETCOLUMNWIDTH, column, column_width as isize);
             }
-
-            move_to(OPEN, margin, actions + p(8), p(95), p(34));
-            move_to(FOLDER, p(125), actions + p(8), p(155), p(34));
-            move_to(COPY, p(290), actions + p(8), p(155), p(34));
-            move_to(EXIT, width - p(98), actions + p(8), p(78), p(34));
-            move_to(STATUS, margin, status + p(4), width - p(159), p(44));
-            move_to(KEYBOARD_HINT, width - p(139), status + p(13), p(119), p(24));
             // Painting the owner-data list inline can reenter WM_NOTIFY while
             // this layout holds App. Invalidate all children for the next turn.
             RedrawWindow(
@@ -1799,10 +1838,10 @@ impl App {
 
     fn query_frame(&self, width: i32) -> RECT {
         RECT {
-            left: self.scale(QUERY_LEFT),
+            left: self.scale(MAIN_MARGIN),
             top: self.scale(16),
-            right: width - self.scale(COMMAND_BUTTONS_WIDTH + 10),
-            bottom: self.scale(54),
+            right: width - self.scale(MAIN_MARGIN + 8 + 88),
+            bottom: self.scale(58),
         }
     }
 
@@ -2070,12 +2109,7 @@ impl App {
         };
         let mut focus = self.query_frame(client.right);
         focus.bottom += p(4);
-        [
-            strip(COMMAND_BAND - 1, COMMAND_BAND + 3),
-            focus,
-            strip(94, 98),
-            strip(COMMAND_BAND + 41, COMMAND_BAND + 45),
-        ]
+        [strip(16, 58), focus, strip(102, 105), strip(158, 162)]
     }
 
     fn invalidate_motion(&mut self, dirty: ui_motion::Dirty) {
@@ -2121,32 +2155,7 @@ impl App {
             if self.high_contrast {
                 FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
             } else {
-                main_style::fill(dc, client, main_style::WHITE);
-                let commands = RECT {
-                    bottom: self.scale(COMMAND_BAND),
-                    ..client
-                };
-                let actions = RECT {
-                    top: client.bottom - self.scale(ACTION_BAND + STATUS_BAND),
-                    ..client
-                };
-                main_style::fill(dc, commands, main_style::TOP);
-                main_style::fill(dc, actions, main_style::BOTTOM);
-                for y in [
-                    commands.bottom,
-                    actions.top,
-                    client.bottom - self.scale(STATUS_BAND),
-                ] {
-                    main_style::fill(
-                        dc,
-                        RECT {
-                            top: y,
-                            bottom: y + 1,
-                            ..client
-                        },
-                        main_style::LINE,
-                    );
-                }
+                main_style::fill(dc, client, main_style::TOP);
             }
             let frame = self.query_frame(client.right);
             let focused = GetFocus() == GetDlgItem(self.hwnd, QUERY as i32);
@@ -2192,13 +2201,332 @@ impl App {
                     .map_or(Self::category_span(self.category), |track| track.value(now));
                 category.left = self.scale(left);
                 category.right = self.scale(right);
-                category.top = self.scale(95);
-                category.bottom = self.scale(97);
+                category.top = self.scale(102);
+                category.bottom = self.scale(105);
                 main_style::fill(dc, category, main_style::BLUE);
                 if let Some(track) = self.motion.result {
                     main_style::draw_result_accent(dc, result, track.fraction(now));
                 }
             }
+        }
+    }
+
+    unsafe fn invalidate_detail(&self) {
+        let detail = unsafe { GetDlgItem(self.hwnd, DETAIL_PANEL as i32) };
+        if !detail.is_null() {
+            unsafe {
+                InvalidateRect(detail, null(), 1);
+            }
+        }
+    }
+
+    unsafe fn paint_detail(&self, dc: HDC, rect: RECT) {
+        unsafe {
+            let p = |value| self.scale(value);
+            let (surface, text, secondary, muted, line, accent, subtle, info_bg, info_border, info_text) =
+                if self.high_contrast {
+                    (
+                        GetSysColor(COLOR_WINDOW),
+                        GetSysColor(COLOR_WINDOWTEXT),
+                        GetSysColor(COLOR_WINDOWTEXT),
+                        GetSysColor(COLOR_WINDOWTEXT),
+                        GetSysColor(COLOR_WINDOWFRAME),
+                        GetSysColor(COLOR_HIGHLIGHT),
+                        GetSysColor(COLOR_WINDOW),
+                        GetSysColor(COLOR_WINDOW),
+                        GetSysColor(COLOR_WINDOWFRAME),
+                        GetSysColor(COLOR_WINDOWTEXT),
+                    )
+                } else {
+                    (
+                        main_style::WHITE,
+                        main_style::TEXT,
+                        main_style::TEXT_SECONDARY,
+                        main_style::TEXT_MUTED,
+                        main_style::LINE,
+                        main_style::BLUE,
+                        main_style::ACCENT_SUBTLE,
+                        main_style::INFO_BG,
+                        main_style::INFO_BORDER,
+                        main_style::INFO_TEXT,
+                    )
+                };
+            main_style::fill(dc, rect, surface);
+            FrameRect(dc, &rect, main_style::brush(dc, line));
+            let left = rect.left + p(14);
+            let right = rect.right - p(14);
+            let header_h = p(38);
+            let draw = |value: &str,
+                        font: HFONT,
+                        color: COLORREF,
+                        mut bounds: RECT,
+                        flags: u32| {
+                SelectObject(dc, font);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, color);
+                let mut wide = wide(value);
+                DrawTextW(dc, wide.as_mut_ptr(), -1, &mut bounds, flags);
+            };
+            draw(
+                "选中项",
+                self.font,
+                muted,
+                RECT {
+                    left,
+                    top: rect.top + p(10),
+                    right,
+                    bottom: rect.top + header_h,
+                },
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            main_style::fill(
+                dc,
+                RECT {
+                    left: rect.left,
+                    top: rect.top + header_h,
+                    right: rect.right,
+                    bottom: rect.top + header_h + 1,
+                },
+                line,
+            );
+
+            let action_height = p(142);
+            let body_bottom = rect.bottom - action_height;
+            let Some(id) = self.selected() else {
+                let empty = RECT {
+                    left,
+                    top: rect.top + header_h,
+                    right,
+                    bottom: body_bottom,
+                };
+                draw(
+                    "未选中任何项目",
+                    self.title_font,
+                    text,
+                    empty,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw(
+                    "从左侧列表中选择一项以查看详情与可用操作。",
+                    self.font,
+                    muted,
+                    RECT {
+                        left,
+                        top: rect.top + (rect.bottom - rect.top) / 2 + p(18),
+                        right,
+                        bottom: body_bottom,
+                    },
+                    DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                return;
+            };
+            let Some(index) = self.displayed_index() else {
+                return;
+            };
+            let Some(entry) = index.entries().get(id) else {
+                return;
+            };
+            let name = index.name(id).to_owned();
+            let applications = self.displayed_category.applications();
+            let full_path = if applications {
+                index.parent_path(id).to_owned()
+            } else {
+                index.full_path(id).to_string_lossy().into_owned()
+            };
+            let is_dir = entry.attributes & 0x10 != 0;
+            let extension = std::path::Path::new(&name)
+                .extension()
+                .map(|value| value.to_string_lossy().to_ascii_uppercase())
+                .unwrap_or_default();
+            let (badge, kind) = if is_dir {
+                ("DIR".to_owned(), "文件夹".to_owned())
+            } else if applications {
+                ("APP".to_owned(), "应用程序（启动入口）".to_owned())
+            } else if extension == "LNK" {
+                ("APP".to_owned(), "快捷方式".to_owned())
+            } else if extension == "EXE" {
+                ("EXE".to_owned(), "应用程序（EXE）".to_owned())
+            } else {
+                let kind = match extension.as_str() {
+                    "TXT" => "文本文档",
+                    "MD" => "Markdown 文档",
+                    "ZIP" => "压缩归档",
+                    "JSON" => "JSON 文件",
+                    "LOG" => "日志文件",
+                    _ => "文件",
+                };
+                (
+                    if extension.is_empty() {
+                        "FILE".to_owned()
+                    } else {
+                        extension.chars().take(4).collect()
+                    },
+                    kind.to_owned(),
+                )
+            };
+
+            let top = rect.top + header_h + p(10);
+            let badge_rect = RECT {
+                left,
+                top,
+                right: left + p(38),
+                bottom: top + p(38),
+            };
+            main_style::fill(dc, badge_rect, subtle);
+            FrameRect(dc, &badge_rect, main_style::brush(dc, subtle));
+            draw(
+                &badge,
+                self.settings_font,
+                accent,
+                badge_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let title_left = badge_rect.right + p(10);
+            draw(
+                &name,
+                self.title_font,
+                text,
+                RECT {
+                    left: title_left,
+                    top,
+                    right,
+                    bottom: top + p(24),
+                },
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            draw(
+                &kind,
+                self.font,
+                muted,
+                RECT {
+                    left: title_left,
+                    top: top + p(24),
+                    right,
+                    bottom: top + p(42),
+                },
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            let mut y = top + p(50);
+            draw(
+                "完整路径",
+                self.font,
+                muted,
+                RECT {
+                    left,
+                    top: y,
+                    right,
+                    bottom: y + p(18),
+                },
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            y += p(18);
+            let path_height = p(52).min((body_bottom - y - p(102)).max(p(26)));
+            let mut wrapped_path = String::new();
+            let mut path_line = String::new();
+            SelectObject(dc, self.font);
+            for ch in full_path.chars() {
+                let mut candidate = path_line.clone();
+                candidate.push(ch);
+                let candidate_wide = wide(&candidate);
+                let mut extent = zeroed();
+                GetTextExtentPoint32W(
+                    dc,
+                    candidate_wide.as_ptr(),
+                    candidate_wide.len().saturating_sub(1) as i32,
+                    &mut extent,
+                );
+                if extent.cx > right - left && !path_line.is_empty() {
+                    wrapped_path.push_str(&path_line);
+                    wrapped_path.push('\n');
+                    path_line.clear();
+                }
+                path_line.push(ch);
+            }
+            wrapped_path.push_str(&path_line);
+            draw(
+                &wrapped_path,
+                self.font,
+                secondary,
+                RECT {
+                    left,
+                    top: y,
+                    right,
+                    bottom: y + path_height,
+                },
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            y += path_height + p(4);
+            let size_text = if is_dir {
+                "—".to_owned()
+            } else {
+                format_size(index.entry_size(id))
+            };
+            for (label, value) in [
+                ("大小", size_text),
+                ("修改时间（UTC）", format_utc(u64::from(entry.modified))),
+            ] {
+                draw(
+                    label,
+                    self.font,
+                    muted,
+                    RECT {
+                        left,
+                        top: y,
+                        right,
+                        bottom: y + p(18),
+                    },
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw(
+                    &value,
+                    self.font,
+                    text,
+                    RECT {
+                        left,
+                        top: y + p(20),
+                        right,
+                        bottom: y + p(38),
+                    },
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                y += p(40);
+            }
+
+            let query = crate::ui::text(GetDlgItem(self.hwnd, QUERY as i32));
+            let note = if query.trim().is_empty() {
+                "当前分类下的搜索结果".to_owned()
+            } else {
+                format!("名称或路径包含「{}」", query.trim())
+            };
+            let note_top = (body_bottom - p(44)).max(y + p(4));
+            let note_rect = RECT {
+                left,
+                top: note_top,
+                right,
+                bottom: (note_top + p(34)).min(body_bottom - p(4)),
+            };
+            main_style::fill(dc, note_rect, info_bg);
+            FrameRect(dc, &note_rect, main_style::brush(dc, info_border));
+            let mut note_inner = note_rect;
+            InflateRect(&mut note_inner, -p(8), -p(7));
+            draw(
+                &note,
+                self.font,
+                info_text,
+                note_inner,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            main_style::fill(
+                dc,
+                RECT {
+                    left: rect.left,
+                    top: body_bottom,
+                    right: rect.right,
+                    bottom: body_bottom + 1,
+                },
+                line,
+            );
         }
     }
 
@@ -2305,6 +2633,7 @@ impl App {
                     _ => None,
                 };
                 let _ = self.update_sort_presentation(self.effective_sort());
+                set_text(GetDlgItem(self.hwnd, SORT as i32), sort_label(self.effective_sort()));
                 self.resume_top_row = Some(session.top_row);
                 self.selection = session.selected_path_utf16.map(|p| SelectionAnchor {
                     entry_id: u32::MAX,
@@ -2867,6 +3196,7 @@ impl App {
             self.result_status = None;
             self.deferred_index_counts = None;
             self.ids = Arc::new(Vec::new());
+            unsafe { self.invalidate_detail(); }
             if let Some(accessibility) = &self.result_accessibility {
                 accessibility.publish(self.ids.clone(), self.displayed_revision, None);
             }
@@ -3501,6 +3831,7 @@ impl App {
                                 );
                                 InvalidateRect(GetDlgItem(self.hwnd, RESULTS as i32), null(), 1);
                                 self.restore_selection();
+                                self.invalidate_detail();
                             }
                             if let Some(top) = self.resume_top_row.take() {
                                 unsafe {
@@ -3671,6 +4002,15 @@ impl App {
             }
             match id {
                 SEARCH => self.queue_search(),
+                SORT => {
+                    let next = match self.effective_sort() {
+                        SortOrder::Preferred => SortOrder::Name,
+                        SortOrder::Name => SortOrder::Size,
+                        SortOrder::Size => SortOrder::Modified,
+                        SortOrder::Modified | SortOrder::Path => SortOrder::Preferred,
+                    };
+                    self.apply_sort(Some(next));
+                }
                 REBUILD => self.start_index(false),
                 SETTINGS => self.show_settings(),
                 EXIT => {
@@ -4253,6 +4593,7 @@ impl App {
             self.notice("设置已保存并生效。".into());
             if sort_changed {
                 self.sort_override = None;
+                set_text(GetDlgItem(self.hwnd, SORT as i32), sort_label(self.effective_sort()));
                 if let Err(error) = self.update_sort_presentation(self.effective_sort()) {
                     self.notice(format!("排序设置已保存，但无法刷新列标题：{error:#}"));
                 }
@@ -4943,7 +5284,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     let style = match header.idFrom as u16 {
                         SEARCH => Some(Button::Primary),
                         OPEN => Some(Button::Outline),
-                        REBUILD | SETTINGS | FOLDER | COPY | EXIT => Some(Button::Secondary),
+                        SORT | REBUILD | SETTINGS | FOLDER | COPY | EXIT => {
+                            Some(Button::Secondary)
+                        }
                         HELP => Some(Button::Link),
                         id => category_for_control(id)
                             .map(|category| Button::Category(category == app.category)),
@@ -4965,6 +5308,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             let info = &*(l as *const NMLISTVIEW);
                             if info.uChanged & LVIF_STATE != 0 {
                                 app.capture_selection();
+                                app.invalidate_detail();
                             }
                             0
                         }
@@ -5056,6 +5400,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     app.motion.paints = app.motion.paints.saturating_add(1);
                 }
                 1
+            }
+            WM_DRAWITEM => {
+                let draw = &*(l as *const DRAWITEMSTRUCT);
+                if draw.CtlID == DETAIL_PANEL as u32 {
+                    app.paint_detail(draw.hDC, draw.rcItem);
+                    return 1;
+                }
+                default_window_proc(app, hwnd, message, w, l)
             }
             WM_CLOSE => {
                 if !app.settings.is_null() && !app.exiting {

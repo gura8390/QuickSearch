@@ -1,6 +1,6 @@
 [package]
 name = "quick-search"
-version = "1.14.0-p7"
+version = "1.14.0-preview-p1"
 edition = "2024"
 rust-version = "1.95"
 description = "极搜：独立 Rust 文件索引与搜索"

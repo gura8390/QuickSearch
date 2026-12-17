@@ -12,12 +12,19 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     red as u32 | (green as u32) << 8 | (blue as u32) << 16
 }
 
-pub(crate) const TOP: COLORREF = rgb(242, 246, 252);
-pub(crate) const BOTTOM: COLORREF = rgb(235, 242, 250);
-pub(crate) const TEXT: COLORREF = rgb(24, 39, 60);
+// 澄明原生工具风 · 预览版色板（冷瓷灰画布、白色表面、澄明蓝强调色）。
+pub(crate) const TOP: COLORREF = rgb(238, 241, 246); // #EEF1F6 bg_canvas
+pub(crate) const BOTTOM: COLORREF = rgb(238, 241, 246); // 扁平画布，无渐变
+pub(crate) const TEXT: COLORREF = rgb(16, 24, 40); // #101828 text_primary
 pub(crate) const WHITE: COLORREF = rgb(255, 255, 255);
-pub(crate) const LINE: COLORREF = rgb(203, 216, 232);
-pub(crate) const BLUE: COLORREF = rgb(23, 91, 191);
+pub(crate) const LINE: COLORREF = rgb(203, 213, 225); // #CBD5E1 border_control
+pub(crate) const BLUE: COLORREF = rgb(31, 111, 235); // #1F6FEB accent_primary
+pub(crate) const TEXT_SECONDARY: COLORREF = rgb(71, 84, 103); // #475467
+pub(crate) const TEXT_MUTED: COLORREF = rgb(107, 122, 144); // #6B7A90
+pub(crate) const ACCENT_SUBTLE: COLORREF = rgb(232, 241, 254); // #E8F1FE
+pub(crate) const INFO_BG: COLORREF = rgb(235, 244, 252); // #EBF4FC
+pub(crate) const INFO_BORDER: COLORREF = rgb(185, 215, 243); // #B9D7F3
+pub(crate) const INFO_TEXT: COLORREF = rgb(15, 108, 189); // #0F6CBD
 
 pub(crate) fn high_contrast() -> bool {
     let mut settings = HIGHCONTRASTW {
@@ -154,33 +161,33 @@ pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: 
     let [idle, hot, pressed] = match style {
         Primary => [
             [BLUE, BLUE, WHITE],
-            [rgb(21, 80, 174), BLUE, WHITE],
-            [rgb(13, 66, 154), BLUE, WHITE],
+            [rgb(21, 87, 192), BLUE, WHITE],
+            [rgb(15, 70, 153), BLUE, WHITE],
         ],
         Outline => [
-            [rgb(247, 250, 255), BLUE, BLUE],
-            [rgb(220, 233, 250), BLUE, BLUE],
-            [rgb(207, 225, 249), BLUE, BLUE],
+            [WHITE, BLUE, BLUE],
+            [rgb(232, 241, 254), BLUE, BLUE],
+            [rgb(210, 228, 252), BLUE, BLUE],
         ],
         Secondary => [
-            [rgb(247, 250, 255), LINE, TEXT],
-            [rgb(222, 233, 247), rgb(154, 177, 208), TEXT],
-            [rgb(209, 224, 243), rgb(125, 166, 222), TEXT],
+            [WHITE, LINE, TEXT],
+            [rgb(242, 245, 249), rgb(151, 165, 184), TEXT],
+            [rgb(225, 231, 240), rgb(151, 165, 184), TEXT],
         ],
         Link => [
             [TOP, TOP, BLUE],
-            [rgb(222, 233, 247), rgb(222, 233, 247), BLUE],
-            [rgb(209, 224, 243), rgb(209, 224, 243), BLUE],
+            [rgb(242, 245, 249), rgb(242, 245, 249), BLUE],
+            [rgb(225, 231, 240), rgb(225, 231, 240), BLUE],
         ],
         Category(true) => [
-            [rgb(225, 238, 255), rgb(125, 166, 222), BLUE],
-            [rgb(215, 232, 253), BLUE, BLUE],
-            [rgb(204, 224, 250), BLUE, BLUE],
+            [rgb(225, 236, 253), BLUE, BLUE],
+            [rgb(210, 228, 252), BLUE, BLUE],
+            [rgb(195, 217, 250), BLUE, BLUE],
         ],
         Category(false) => [
-            [rgb(247, 250, 255), LINE, TEXT],
-            [rgb(234, 242, 252), rgb(154, 177, 208), TEXT],
-            [rgb(221, 235, 252), rgb(125, 166, 222), BLUE],
+            [WHITE, LINE, TEXT],
+            [rgb(242, 245, 249), rgb(151, 165, 184), TEXT],
+            [rgb(225, 231, 240), rgb(151, 165, 184), BLUE],
         ],
     };
     let [background, border, foreground] = if level <= 1. {
@@ -194,19 +201,9 @@ pub(crate) fn draw_button(draw: &NMCUSTOMDRAW, style: Button, font: HFONT, dpi: 
         if saved == 0 {
             return;
         }
-        let radius = (7 * dpi / 96).max(1) as i32;
-        SelectObject(dc, brush(dc, background));
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCPenColor(dc, border);
-        RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius,
-            radius,
-        );
+        // 预览版：Win10 式 0px 纯直角，不使用圆角或阴影。
+        FillRect(dc, &rect, brush(dc, background));
+        FrameRect(dc, &rect, brush(dc, border));
         if !font.is_null() {
             SelectObject(dc, font);
         }

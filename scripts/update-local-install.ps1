@@ -34,7 +34,11 @@ if (-not (Test-Path -LiteralPath $sourceAssets)) {
 if (Test-Path -LiteralPath $sourceAssets) {
     Copy-Item -LiteralPath $sourceAssets -Destination (Join-Path $installDir 'assets\app.ico') -Force
 }
-foreach ($file in @('README.md', 'MCP.md', 'PERFORMANCE_REPORT.md', 'CONTENT_SEARCH_STUDY.md', '使用说明.txt', 'LICENSE.txt')) {
+$sourceFont = Join-Path $projectRoot 'assets\FZGWKaiS.ttf'
+if (Test-Path -LiteralPath $sourceFont) {
+    Copy-Item -LiteralPath $sourceFont -Destination (Join-Path $installDir 'assets\FZGWKaiS.ttf') -Force
+}
+foreach ($file in @('README.md', 'PREVIEW_UI.md', 'MCP.md', 'PERFORMANCE_REPORT.md', 'CONTENT_SEARCH_STUDY.md', '使用说明.txt', 'LICENSE.txt')) {
     $source = Join-Path $projectRoot $file
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination (Join-Path $installDir $file) -Force

@@ -26,7 +26,11 @@ if (Test-Path -LiteralPath $stage) {
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'assets') | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage '极搜.exe') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'assets\app.ico') -Destination (Join-Path $stage 'assets\app.ico') -Force
-foreach ($file in @('README.md', 'MCP.md', 'PERFORMANCE_REPORT.md', 'CONTENT_SEARCH_STUDY.md', '使用说明.txt', 'LICENSE.txt')) {
+$font = Join-Path $projectRoot 'assets\FZGWKaiS.ttf'
+if (Test-Path -LiteralPath $font) {
+    Copy-Item -LiteralPath $font -Destination (Join-Path $stage 'assets\FZGWKaiS.ttf') -Force
+}
+foreach ($file in @('README.md', 'PREVIEW_UI.md', 'MCP.md', 'PERFORMANCE_REPORT.md', 'CONTENT_SEARCH_STUDY.md', '使用说明.txt', 'LICENSE.txt')) {
     $source = Join-Path $projectRoot $file
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination (Join-Path $stage $file) -Force

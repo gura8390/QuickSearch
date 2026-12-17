@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "quick-search"
-version = "1.14.0-p7"
+version = "1.14.0-preview-p1"
 dependencies = [
  "ahash",
  "anyhow",

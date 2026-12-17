@@ -7,7 +7,7 @@ pub(super) const FOCUS_MS: u32 = 160;
 pub(super) const CATEGORY_MS: u32 = 200;
 pub(super) const RESULT_MS: u32 = 230;
 pub(super) const BUTTON_MS: u32 = 105;
-pub(super) const BUTTON_COUNT: usize = 13;
+pub(super) const BUTTON_COUNT: usize = 14;
 
 #[derive(Clone, Copy)]
 pub(super) struct Timeline {
