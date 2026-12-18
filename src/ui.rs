@@ -1483,7 +1483,16 @@ impl App {
                     serde_json::json!({"list_hwnd":list as usize,"header_hwnd":header as usize,"header_parent_hwnd":GetParent(header) as usize,"header_control_id":GetDlgCtrlID(header),"list_installed":list_installed,"header_installed":header_installed}),
                 );
             }
-            self.child(self.hwnd, "STATIC", "", 0x000D, DETAIL_PANEL);
+            // 详情面板是自绘 STATIC，会覆盖其矩形并在选中项变化时重绘。
+            // 它必须位于操作按钮之下，并参与兄弟窗口裁剪，否则重绘会盖住
+            // “打开 / 打开所在目录 / 复制完整路径”，直到鼠标悬停按钮才恢复。
+            self.child(
+                self.hwnd,
+                "STATIC",
+                "",
+                0x000D | WS_CLIPSIBLINGS,
+                DETAIL_PANEL,
+            );
             for (id, label) in [
                 (OPEN, "打开"),
                 (FOLDER, "打开所在目录"),
@@ -1494,7 +1503,7 @@ impl App {
                     self.hwnd,
                     "BUTTON",
                     label,
-                    WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    WS_TABSTOP | WS_CLIPSIBLINGS | BS_PUSHBUTTON as u32,
                     id,
                 );
             }
@@ -1800,6 +1809,17 @@ impl App {
                 detail_width - p(28),
                 p(34),
             );
+            for id in [OPEN, FOLDER, COPY] {
+                SetWindowPos(
+                    GetDlgItem(self.hwnd, id as i32),
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             let list = GetDlgItem(self.hwnd, RESULTS as i32);
             let available = list_width - p(20);
             let name = available * 29 / 100;
