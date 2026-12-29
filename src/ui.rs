@@ -4,7 +4,7 @@ mod ui_motion;
 
 use crate::header_accessibility;
 use crate::{
-    config::{AppConfig, DefaultSort, autostart_enabled, write_autostart},
+    config::{AppConfig, DefaultSort, FontChoice, ThemeMode, autostart_enabled, write_autostart},
     engine::{self, ChangeImpact, Index, ScanOptions, ScanProgress},
     main_style,
     query::{self, SearchOptions, SearchRefreshScope, SearchResult, SortOrder},
@@ -47,8 +47,10 @@ use windows_sys::Win32::{
 
 const PRODUCT: &str = crate::supervisor::PRODUCT;
 
-// The portable package omits the proprietary font. Look for the user-supplied
-// private resource and installed fonts before explicitly selecting the fallback.
+static EMBEDDED_KAI_FONT: &[u8] = include_bytes!("../assets/FZGWKaiS.ttf");
+static EMBEDDED_FONT_LOADED: OnceLock<()> = OnceLock::new();
+
+// 默认内嵌方正公文楷体（FZGWKaiS.ttf），确保无外部运行期字体依赖；同时支持在设置中切换微软雅黑 UI。
 pub(crate) fn preferred_font_face() -> &'static str {
     const PREFERRED: &str = "方正公文楷体";
     const FALLBACK: &str = "Microsoft YaHei UI";
@@ -64,16 +66,25 @@ pub(crate) fn preferred_font_face() -> &'static str {
     }
 
     unsafe {
-        if let Some(path) = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(|dir| dir.join("assets/FZGWKaiS.ttf")))
-        {
-            AddFontResourceExW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                FR_PRIVATE,
-                null_mut(),
+        EMBEDDED_FONT_LOADED.get_or_init(|| {
+            let mut installed = 0u32;
+            AddFontMemResourceEx(
+                EMBEDDED_KAI_FONT.as_ptr().cast(),
+                EMBEDDED_KAI_FONT.len() as u32,
+                null(),
+                &mut installed,
             );
-        }
+            if let Some(path) = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|dir| dir.join("assets/FZGWKaiS.ttf")))
+            {
+                AddFontResourceExW(
+                    wide(&path.to_string_lossy()).as_ptr(),
+                    FR_PRIVATE,
+                    null_mut(),
+                );
+            }
+        });
 
         let dc = GetDC(null_mut());
         if dc.is_null() {
@@ -101,6 +112,7 @@ pub(crate) fn preferred_font_face() -> &'static str {
 
 const CLASS: &str = "QuickSearch.Native.1";
 const SETTINGS_CLASS: &str = "QuickSearch.Settings.1";
+const ABOUT_CLASS: &str = "QuickSearch.About.1";
 const EVENT: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const CONTROL: u32 = WM_APP + 21;
@@ -137,6 +149,7 @@ const CATEGORY_EXE: u16 = 1018;
 const CATEGORY_FOLDERS: u16 = 1019;
 const CATEGORY_OTHER: u16 = 1020;
 const SORT: u16 = 1021;
+const ABOUT: u16 = 1022;
 const DETAIL_PANEL: u16 = 1201;
 const CATEGORY_CONTROLS: [(SearchCategory, u16, &str, i32); 5] = [
     (SearchCategory::All, CATEGORY_ALL, "全部", 58),
@@ -177,7 +190,7 @@ const MOTION_BUTTONS: [u16; ui_motion::BUTTON_COUNT] = [
     OPEN,
     FOLDER,
     COPY,
-    EXIT,
+    ABOUT,
     HELP,
     CATEGORY_ALL,
     CATEGORY_APPLICATIONS,
@@ -202,7 +215,16 @@ const TRAY_SECONDS: u16 = 2013;
 const DEFAULT_SORT_PRIORITY: u16 = 2014;
 const DEFAULT_SORT_NATURAL: u16 = 2015;
 const UI_MOTION: u16 = 2016;
+const THEME_SYSTEM: u16 = 2017;
+const THEME_LIGHT: u16 = 2018;
+const THEME_DARK: u16 = 2019;
+const FONT_KAI: u16 = 2020;
+const FONT_YAHEI: u16 = 2021;
 const DEFAULT_SORT_LABEL: u16 = 2115;
+const THEME_LABEL: u16 = 2116;
+const FONT_LABEL: u16 = 2117;
+const ABOUT_TEXT: u16 = 2201;
+const ABOUT_CLOSE: u16 = 2202;
 // Windows ListView allocates per-item state even in owner-data mode. Feeding
 // it millions of rows makes the UI stop painting and balloon memory; keep the
 // displayed prefix bounded while the engine still reports the exact total.
@@ -237,6 +259,60 @@ fn sort_label(sort: SortOrder) -> &'static str {
         SortOrder::Path => "排序：路径",
         SortOrder::Size => "排序：大小",
         SortOrder::Modified => "排序：修改时间",
+    }
+}
+
+fn clamp_rect_to_work_area(x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let probe = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+        let monitor = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..zeroed()
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return (x, y, width, height);
+        }
+        let work = info.rcWork;
+        let max_w = (work.right - work.left).max(400);
+        let max_h = (work.bottom - work.top).max(300);
+        let w = width.min(max_w);
+        let h = height.min(max_h);
+        let cx = x.clamp(work.left, (work.right - w).max(work.left));
+        let cy = y.clamp(work.top, (work.bottom - h).max(work.top));
+        (cx, cy, w, h)
+    }
+}
+
+fn center_rect_on_owner(owner: HWND, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut owner_rect: RECT = zeroed();
+        let (x, y) = if !owner.is_null() && GetWindowRect(owner, &mut owner_rect) != 0 {
+            let cx = owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2;
+            let cy = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2;
+            (cx, cy)
+        } else {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let w = info.rcWork;
+                (
+                    w.left + (w.right - w.left - width) / 2,
+                    w.top + (w.bottom - w.top - height) / 2,
+                )
+            } else {
+                (100, 100)
+            }
+        };
+        clamp_rect_to_work_area(x, y, width, height)
     }
 }
 
@@ -555,6 +631,7 @@ struct PendingPresentation {
 struct App {
     hwnd: HWND,
     settings: HWND,
+    about: HWND,
     settings_autostart_initial: bool,
     config_dir: PathBuf,
     config: AppConfig,
@@ -757,6 +834,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
             return Ok(());
         }
         let config = AppConfig::load(&config_dir).context("无法读取极搜设置")?;
+        main_style::set_active_theme(config.theme_mode);
         let endpoint = crate::supervisor::worker_endpoint().context("缺少极搜唤醒进程")?;
         let resume_client = quick_search::resume::ResumeClient::connect(endpoint, &config_dir)?;
         let _exit_signal = crate::supervisor::WorkerExitSignal::start(endpoint)?;
@@ -791,6 +869,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 ),
             ),
             (SETTINGS_CLASS, Some(settings_proc)),
+            (ABOUT_CLASS, Some(about_proc)),
         ] {
             let class_name = wide(name);
             let wc = WNDCLASSEXW {
@@ -813,6 +892,7 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
         let state = Box::new(RefCell::new(App {
             hwnd: null_mut(),
             settings: null_mut(),
+            about: null_mut(),
             settings_autostart_initial: false,
             config_dir,
             config,
@@ -1006,14 +1086,24 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                     continue;
                 }
             }
-            if message.message == WM_KEYDOWN && (root == hwnd || root == app.settings) {
+            if message.message == WM_KEYDOWN
+                && (root == hwnd || root == app.settings || root == app.about)
+            {
                 if root == app.settings && message.wParam as u32 == 0x1B {
                     app.close_settings();
+                    continue;
+                }
+                if root == app.about && message.wParam as u32 == 0x1B {
+                    app.close_about();
                     continue;
                 }
                 if root == hwnd {
                     let ctrl = GetKeyState(0x11) < 0;
                     let key = message.wParam as u32;
+                    if ctrl && key == 0x51 {
+                        app.act(EXIT);
+                        continue;
+                    }
                     if ctrl && (0x31..=0x34).contains(&key) {
                         app.sort_by_column((key - 0x31) as usize);
                         continue;
@@ -1068,7 +1158,11 @@ pub fn run(config_dir: PathBuf) -> Result<()> {
                 }
             }
             let settings = app.settings;
+            let about = app.about;
             drop(app);
+            if !about.is_null() && IsDialogMessageW(about, &message) != 0 {
+                continue;
+            }
             if !settings.is_null() && IsDialogMessageW(settings, &message) != 0 {
                 continue;
             }
@@ -1251,7 +1345,7 @@ impl App {
                 GetModuleHandleW(null()),
                 null(),
             );
-            let font = if parent == self.settings {
+            let font = if parent == self.settings || parent == self.about {
                 self.settings_font
             } else {
                 self.font
@@ -1260,8 +1354,16 @@ impl App {
             hwnd
         }
     }
+    fn active_font_face(&self) -> &'static str {
+        match self.config.font_choice {
+            FontChoice::FzGwKai => self.font_face,
+            FontChoice::MicrosoftYaHei => "Microsoft YaHei UI",
+        }
+    }
     unsafe fn fonts(&mut self) {
         unsafe {
+            let face = self.active_font_face();
+            let kai_bump = if face == "方正公文楷体" { 1 } else { 0 };
             let make = |face: &str, height: i32, weight: i32| {
                 CreateFontW(
                     -self.scale(height),
@@ -1280,9 +1382,9 @@ impl App {
                     wide(face).as_ptr(),
                 )
             };
-            let font = make("Microsoft YaHei UI", 16, 400);
-            let title = make("Microsoft YaHei UI", 19, 600);
-            let settings = make(self.font_face, 18, 400);
+            let font = make(face, 16 + kai_bump, 400);
+            let title = make(face, 19 + kai_bump, 600);
+            let settings = make(face, 17 + kai_bump, 400);
             EnumChildWindows(self.hwnd, Some(font_child), font as isize);
             SendMessageW(
                 GetDlgItem(self.hwnd, RESULTS_LABEL as i32),
@@ -1292,6 +1394,9 @@ impl App {
             );
             if !self.settings.is_null() {
                 EnumChildWindows(self.settings, Some(font_child), settings as isize);
+            }
+            if !self.about.is_null() {
+                EnumChildWindows(self.about, Some(font_child), settings as isize);
             }
             DeleteObject(std::mem::replace(&mut self.font, font));
             DeleteObject(std::mem::replace(&mut self.title_font, title));
@@ -1324,7 +1429,7 @@ impl App {
             self.dpi = GetDpiForWindow(self.hwnd).max(96);
             self.refresh_motion_preference();
             self.fonts();
-            main_style::caption(self.hwnd, self.high_contrast);
+            main_style::apply_window_chrome(self.hwnd, self.high_contrast);
             self.child(self.hwnd, "STATIC", "搜索文件或目录", 0, SEARCH_LABEL);
             self.child(
                 self.hwnd,
@@ -1497,7 +1602,7 @@ impl App {
                 (OPEN, "打开"),
                 (FOLDER, "打开所在目录"),
                 (COPY, copy_label(self.category.applications())),
-                (EXIT, "退出"),
+                (ABOUT, "关于"),
             ] {
                 self.child(
                     self.hwnd,
@@ -1769,7 +1874,7 @@ impl App {
                 check_left += p(check_width) + p(6);
             }
 
-            let tools = [(SORT, 128), (REBUILD, 80), (HELP, 70), (SETTINGS, 56), (EXIT, 56)];
+            let tools = [(SORT, 128), (REBUILD, 80), (HELP, 70), (SETTINGS, 56), (ABOUT, 56)];
             let tools_width = tools.iter().map(|(_, w)| p(*w)).sum::<i32>() + p(6) * 4;
             let mut tool_left = width - margin - tools_width;
             let status_width = (tool_left - margin - p(12)).max(p(120));
@@ -1848,8 +1953,10 @@ impl App {
                 SetWindowTheme(list, null(), null());
                 (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
             } else {
-                SetWindowTheme(list, wide("Explorer").as_ptr(), null());
-                (main_style::WHITE, main_style::TEXT)
+                let p = main_style::palette();
+                let theme = if p.dark { "DarkMode_Explorer" } else { "Explorer" };
+                SetWindowTheme(list, wide(theme).as_ptr(), null());
+                (p.bg_surface, p.text_primary)
             };
             SendMessageW(list, LVM_SETBKCOLOR, 0, background as isize);
             SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, background as isize);
@@ -1874,6 +1981,7 @@ impl App {
         self.motion_enabled()
             && !self.exiting
             && self.settings.is_null()
+            && self.about.is_null()
             && unsafe { self.can_search() && GetForegroundWindow() == self.hwnd }
     }
 
@@ -2173,10 +2281,11 @@ impl App {
         unsafe {
             let mut client: RECT = zeroed();
             GetClientRect(self.hwnd, &mut client);
+            let p = main_style::palette();
             if self.high_contrast {
                 FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
             } else {
-                main_style::fill(dc, client, main_style::TOP);
+                main_style::fill(dc, client, p.bg_canvas);
             }
             let frame = self.query_frame(client.right);
             let focused = GetFocus() == GetDlgItem(self.hwnd, QUERY as i32);
@@ -2192,11 +2301,11 @@ impl App {
             } else {
                 (
                     if focused {
-                        main_style::BLUE
+                        p.focus_ring
                     } else {
-                        main_style::LINE
+                        p.border_control
                     },
-                    main_style::WHITE,
+                    p.bg_control,
                 )
             };
             main_style::fill(dc, frame, border);
@@ -2224,7 +2333,7 @@ impl App {
                 category.right = self.scale(right);
                 category.top = self.scale(102);
                 category.bottom = self.scale(105);
-                main_style::fill(dc, category, main_style::BLUE);
+                main_style::fill(dc, category, p.accent_primary);
                 if let Some(track) = self.motion.result {
                     main_style::draw_result_accent(dc, result, track.fraction(now));
                 }
@@ -2259,17 +2368,18 @@ impl App {
                         GetSysColor(COLOR_WINDOWTEXT),
                     )
                 } else {
+                    let pal = main_style::palette();
                     (
-                        main_style::WHITE,
-                        main_style::TEXT,
-                        main_style::TEXT_SECONDARY,
-                        main_style::TEXT_MUTED,
-                        main_style::LINE,
-                        main_style::BLUE,
-                        main_style::ACCENT_SUBTLE,
-                        main_style::INFO_BG,
-                        main_style::INFO_BORDER,
-                        main_style::INFO_TEXT,
+                        pal.bg_surface,
+                        pal.text_primary,
+                        pal.text_secondary,
+                        pal.text_muted,
+                        pal.border_control,
+                        pal.accent_primary,
+                        pal.accent_subtle,
+                        pal.info_bg,
+                        pal.info_border,
+                        pal.info_text,
                     )
                 };
             main_style::fill(dc, rect, surface);
@@ -2314,18 +2424,17 @@ impl App {
             let action_height = p(142);
             let body_bottom = rect.bottom - action_height;
             let Some(id) = self.selected() else {
-                let empty = RECT {
-                    left,
-                    top: rect.top + header_h,
-                    right,
-                    bottom: body_bottom,
-                };
                 draw(
                     "未选中任何项目",
                     self.title_font,
                     text,
-                    empty,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    RECT {
+                        left,
+                        top: rect.top + (rect.bottom - rect.top) / 2 - p(36),
+                        right,
+                        bottom: rect.top + (rect.bottom - rect.top) / 2 - p(8),
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 draw(
                     "从左侧列表中选择一项以查看详情与可用操作。",
@@ -2333,11 +2442,11 @@ impl App {
                     muted,
                     RECT {
                         left,
-                        top: rect.top + (rect.bottom - rect.top) / 2 + p(18),
+                        top: rect.top + (rect.bottom - rect.top) / 2,
                         right,
                         bottom: body_bottom,
                     },
-                    DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
                 );
                 return;
             };
@@ -2554,6 +2663,35 @@ impl App {
     unsafe fn notice(&mut self, mut value: String) {
         self.result_status = None;
         self.deferred_index_counts = None;
+        let is_result_summary = value.starts_with("找到 ");
+        let has_prefix = value.starts_with("[信息]")
+            || value.starts_with("[成功]")
+            || value.starts_with("[警告]")
+            || value.starts_with("[错误]");
+        if !is_result_summary && !has_prefix && !value.trim().is_empty() {
+            let prefix = if value.contains("失败")
+                || value.contains("无法")
+                || value.contains("错误")
+                || value.contains("损坏")
+            {
+                "[错误] "
+            } else if value.contains("警告")
+                || value.contains("已变更")
+                || value.contains("已变化")
+                || value.contains("请先")
+                || value.contains("尚不可用")
+            {
+                "[警告] "
+            } else if value.contains("已复制")
+                || value.contains("已保存")
+                || value.contains("已完成")
+            {
+                "[成功] "
+            } else {
+                "[信息] "
+            };
+            value.insert_str(0, prefix);
+        }
         if let Some(error) = &self.search_settings_error
             && !value.contains(error)
         {
@@ -2660,6 +2798,7 @@ impl App {
                     } else {
                         (width, height)
                     };
+                    let (x, y, width, height) = clamp_rect_to_work_area(x, y, width, height);
                     SetWindowPos(
                         self.hwnd,
                         null_mut(),
@@ -4019,6 +4158,7 @@ impl App {
                 }
                 REBUILD => self.start_index(false),
                 SETTINGS => self.show_settings(),
+                ABOUT => self.show_about(),
                 EXIT => {
                     self.exiting = true;
                     PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
@@ -4132,6 +4272,7 @@ impl App {
                         Ctrl+C　复制完整路径（结果列表中）\n\
                         F5　重建索引\n\
                         Ctrl+,　打开设置\n\
+                        Ctrl+Q　彻底退出极搜\n\
                         Ctrl+1　按自然名称排序\n\
                         Ctrl+2　按所在目录排序\n\
                         Ctrl+3　按大小排序\n\
@@ -4247,6 +4388,123 @@ impl App {
             }
         }
     }
+    unsafe fn show_about(&mut self) {
+        unsafe {
+            self.show();
+            if !self.about.is_null() {
+                SetForegroundWindow(self.about);
+                return;
+            }
+            if !self.settings.is_null() {
+                SetForegroundWindow(self.settings);
+                return;
+            }
+            let s = self.dpi as i32;
+            let width = 520 * s / 96;
+            let height = 340 * s / 96;
+            let (x, y, width, height) = center_rect_on_owner(self.hwnd, width, height);
+            let state = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
+            self.about = CreateWindowExW(
+                WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
+                wide(ABOUT_CLASS).as_ptr(),
+                wide("极搜 · 关于").as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                x,
+                y,
+                width,
+                height,
+                self.hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                state as *const _,
+            );
+            if self.about.is_null() {
+                self.notice("[错误] 无法打开关于窗口。".into());
+                return;
+            }
+            main_style::apply_window_chrome(self.about, self.high_contrast);
+            let dpi_pct = (self.dpi * 100 + 48) / 96;
+            let theme_name = match self.config.theme_mode {
+                ThemeMode::System => {
+                    if main_style::palette().dark {
+                        "跟随系统（当前深色）"
+                    } else {
+                        "跟随系统（当前浅色）"
+                    }
+                }
+                ThemeMode::Light => "浅色",
+                ThemeMode::Dark => "深色",
+            };
+            let font_name = self.active_font_face();
+            let info = format!(
+                "极搜（QuickSearch）版本：{ver}\r\n\
+                 遵循设计规范：澄明原生工具风 0.0.4-p1\r\n\
+                 界面与渲染架构：纯原生 Win32 + GDI + SysListView32 虚拟列表 + 双进程休眠\r\n\
+                 当前 DPI 读数：{dpi} DPI（{dpi_pct}%，PerMonitorV2）\r\n\
+                 当前主题与字体：{theme_name} / {font_name}\r\n\
+                 数据目录：{dir}\r\n\
+                 本地 MCP 服务：Streamable HTTP（127.0.0.1，--mcp）",
+                ver = env!("CARGO_PKG_VERSION"),
+                dpi = self.dpi,
+                dir = self.config_dir.display(),
+            );
+            self.child(self.about, "STATIC", &info, 0, ABOUT_TEXT);
+            self.child(
+                self.about,
+                "BUTTON",
+                "关闭(&C)",
+                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                ABOUT_CLOSE,
+            );
+            self.about_layout(self.about);
+            EnableWindow(self.hwnd, 0);
+            ShowWindow(self.about, SW_SHOWNORMAL);
+            SetFocus(GetDlgItem(self.about, ABOUT_CLOSE as i32));
+        }
+    }
+    unsafe fn about_layout(&self, hwnd: HWND) {
+        unsafe {
+            let p = |v: i32| v * self.dpi as i32 / 96;
+            let mut rect: RECT = zeroed();
+            GetClientRect(hwnd, &mut rect);
+            MoveWindow(
+                GetDlgItem(hwnd, ABOUT_TEXT as i32),
+                p(24),
+                p(20),
+                rect.right - p(48),
+                rect.bottom - p(80),
+                0,
+            );
+            MoveWindow(
+                GetDlgItem(hwnd, ABOUT_CLOSE as i32),
+                rect.right - p(112),
+                rect.bottom - p(48),
+                p(88),
+                p(32),
+                0,
+            );
+            RedrawWindow(
+                hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+    }
+    unsafe fn close_about(&mut self) {
+        unsafe {
+            let hwnd = self.about;
+            self.about = null_mut();
+            if !hwnd.is_null() {
+                DestroyWindow(hwnd);
+            }
+            EnableWindow(self.hwnd, 1);
+            if !self.exiting {
+                SetForegroundWindow(self.hwnd);
+                SetFocus(GetDlgItem(self.hwnd, ABOUT as i32));
+            }
+        }
+    }
     unsafe fn show_settings(&mut self) {
         unsafe {
             self.show();
@@ -4254,17 +4512,21 @@ impl App {
                 SetForegroundWindow(self.settings);
                 return;
             }
+            if !self.about.is_null() {
+                self.close_about();
+            }
             let s = self.dpi as i32;
             let width = 700 * s / 96;
-            let height = 580 * s / 96;
+            let height = 656 * s / 96;
+            let (x, y, width, height) = center_rect_on_owner(self.hwnd, width, height);
             let state = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
             self.settings = CreateWindowExW(
                 WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
                 wide(SETTINGS_CLASS).as_ptr(),
                 wide("极搜 · 设置").as_ptr(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
                 width,
                 height,
                 self.hwnd,
@@ -4273,9 +4535,10 @@ impl App {
                 state as *const _,
             );
             if self.settings.is_null() {
-                self.notice("无法打开设置窗口。".into());
+                self.notice("[错误] 无法打开设置窗口。".into());
                 return;
             }
+            main_style::apply_window_chrome(self.settings, self.high_contrast);
             self.create_settings(self.settings);
             EnableWindow(self.hwnd, 0);
             ShowWindow(self.settings, SW_SHOWNORMAL);
@@ -4385,6 +4648,27 @@ impl App {
                     self.config.default_sort == sort,
                 );
             }
+            self.child(hwnd, "STATIC", "主题模式", WS_GROUP, THEME_LABEL);
+            for (id, label, mode, group) in [
+                (THEME_SYSTEM, "跟随系统", ThemeMode::System, WS_GROUP | WS_TABSTOP),
+                (THEME_LIGHT, "浅色", ThemeMode::Light, 0),
+                (THEME_DARK, "深色", ThemeMode::Dark, 0),
+            ] {
+                check(
+                    self.child(hwnd, "BUTTON", label, group | BS_AUTORADIOBUTTON as u32, id),
+                    self.config.theme_mode == mode,
+                );
+            }
+            self.child(hwnd, "STATIC", "界面字体", WS_GROUP, FONT_LABEL);
+            for (id, label, choice, group) in [
+                (FONT_KAI, "方正公文楷体", FontChoice::FzGwKai, WS_GROUP | WS_TABSTOP),
+                (FONT_YAHEI, "微软雅黑 UI", FontChoice::MicrosoftYaHei, 0),
+            ] {
+                check(
+                    self.child(hwnd, "BUTTON", label, group | BS_AUTORADIOBUTTON as u32, id),
+                    self.config.font_choice == choice,
+                );
+            }
             self.child(hwnd, "STATIC", "后台休眠等待（秒）(&B)", WS_GROUP, 2112);
             self.child(
                 hwnd,
@@ -4443,11 +4727,18 @@ impl App {
             place(DEFAULT_SORT_LABEL, 20, 328, p(134), p(30));
             place(DEFAULT_SORT_PRIORITY, 163, 326, p(156), p(30));
             place(DEFAULT_SORT_NATURAL, 327, 326, p(180), p(30));
-            place(2112, 20, 364, p(400), p(30));
-            place(BACKGROUND_SECONDS, 450, 364, p(100), p(30));
-            place(2113, 20, 402, p(410), p(30));
-            place(TRAY_SECONDS, 450, 402, p(100), p(30));
-            place(SETTING_STATUS, 20, 442, width - p(40), p(44));
+            place(THEME_LABEL, 20, 364, p(134), p(30));
+            place(THEME_SYSTEM, 163, 362, p(120), p(30));
+            place(THEME_LIGHT, 291, 362, p(92), p(30));
+            place(THEME_DARK, 391, 362, p(92), p(30));
+            place(FONT_LABEL, 20, 400, p(134), p(30));
+            place(FONT_KAI, 163, 398, p(164), p(30));
+            place(FONT_YAHEI, 335, 398, p(156), p(30));
+            place(2112, 20, 438, p(400), p(30));
+            place(BACKGROUND_SECONDS, 450, 438, p(100), p(30));
+            place(2113, 20, 476, p(410), p(30));
+            place(TRAY_SECONDS, 450, 476, p(100), p(30));
+            place(SETTING_STATUS, 20, 514, width - p(40), p(44));
             let y = rect.bottom - p(48);
             MoveWindow(
                 GetDlgItem(hwnd, SAVE as i32),
@@ -4534,6 +4825,18 @@ impl App {
                     return;
                 }
             };
+            next.theme_mode = if checked(GetDlgItem(hwnd, THEME_LIGHT as i32)) {
+                ThemeMode::Light
+            } else if checked(GetDlgItem(hwnd, THEME_DARK as i32)) {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::System
+            };
+            next.font_choice = if checked(GetDlgItem(hwnd, FONT_YAHEI as i32)) {
+                FontChoice::MicrosoftYaHei
+            } else {
+                FontChoice::FzGwKai
+            };
             let indexing_changed = next.roots != self.config.roots
                 || next.excluded != self.config.excluded
                 || next.include_hidden != self.config.include_hidden;
@@ -4590,13 +4893,30 @@ impl App {
             let phonetic_changed = next.chinese_phonetic != self.config.chinese_phonetic;
             let sort_changed = next.default_sort != self.config.default_sort;
             let motion_changed = next.ui_motion != self.config.ui_motion;
+            let theme_changed = next.theme_mode != self.config.theme_mode;
+            let font_changed = next.font_choice != self.config.font_choice;
             self.config = next;
             if motion_changed {
                 self.refresh_motion_preference();
             }
+            if theme_changed {
+                main_style::set_active_theme(self.config.theme_mode);
+                main_style::apply_window_chrome(self.hwnd, self.high_contrast);
+                self.result_colors(GetDlgItem(self.hwnd, RESULTS as i32));
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+            if font_changed {
+                self.fonts();
+                self.layout();
+            }
             self.search_settings_error = None;
             self.close_settings();
-            self.notice("设置已保存并生效。".into());
+            self.notice("[成功] 设置已保存并生效。".into());
             if sort_changed {
                 self.sort_override = None;
                 set_text(GetDlgItem(self.hwnd, SORT as i32), sort_label(self.effective_sort()));
@@ -4999,16 +5319,22 @@ unsafe fn native_control_color(
             SetBkColor(dc, GetSysColor(COLOR_WINDOW));
             return Some(GetSysColorBrush(COLOR_WINDOW) as isize);
         }
-        let background = if settings || message == WM_CTLCOLOREDIT {
-            main_style::WHITE
+        let p = main_style::palette();
+        let background = if settings {
+            if message == WM_CTLCOLOREDIT {
+                p.bg_control
+            } else {
+                p.bg_surface
+            }
+        } else if message == WM_CTLCOLOREDIT {
+            p.bg_control
         } else {
             match GetDlgCtrlID(control) as u16 {
-                RESULTS_LABEL | QUERY => main_style::WHITE,
-                OPEN | FOLDER | COPY | EXIT | STATUS | KEYBOARD_HINT => main_style::BOTTOM,
-                _ => main_style::TOP,
+                RESULTS_LABEL | QUERY => p.bg_surface,
+                _ => p.bg_canvas,
             }
         };
-        SetTextColor(dc, main_style::TEXT);
+        SetTextColor(dc, p.text_primary);
         SetBkColor(dc, background);
         Some(main_style::brush(dc, background) as isize)
     }
@@ -5149,8 +5475,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 app.high_contrast = main_style::high_contrast();
+                main_style::set_active_theme(app.config.theme_mode);
                 app.refresh_motion_preference();
-                main_style::caption(hwnd, app.high_contrast);
+                main_style::apply_window_chrome(hwnd, app.high_contrast);
+                if !app.settings.is_null() {
+                    main_style::apply_window_chrome(app.settings, app.high_contrast);
+                }
+                if !app.about.is_null() {
+                    main_style::apply_window_chrome(app.about, app.high_contrast);
+                }
                 app.result_colors(GetDlgItem(hwnd, RESULTS as i32));
                 RedrawWindow(
                     hwnd,
@@ -5290,7 +5623,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     let style = match header.idFrom as u16 {
                         SEARCH => Some(Button::Primary),
                         OPEN => Some(Button::Outline),
-                        SORT | REBUILD | HELP | SETTINGS | FOLDER | COPY | EXIT => {
+                        SORT | REBUILD | HELP | SETTINGS | ABOUT | FOLDER | COPY => {
                             Some(Button::Secondary)
                         }
                         id => category_for_control(id)
@@ -5298,8 +5631,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     };
                     if let Some(style) = style {
                         let draw = &*(l as *const NMCUSTOMDRAW);
-                        if draw.dwDrawStage == CDDS_PREPAINT && draw.uItemState & CDIS_DISABLED == 0
-                        {
+                        if draw.dwDrawStage == CDDS_PREPAINT {
                             let level = app.animated_button_level(header.idFrom as u16, draw);
                             main_style::draw_button(draw, style, app.font, app.dpi, level);
                             return CDRF_SKIPDEFAULT as LRESULT;
@@ -5455,6 +5787,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 app.exiting = true;
                 app.cancel_motion("close");
                 app.cancel.store(true, Ordering::Release);
+                app.close_about();
                 app.close_settings();
                 PostQuitMessage(0);
                 0
@@ -5503,15 +5836,11 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
             WM_ERASEBKGND => {
                 let mut r: RECT = zeroed();
                 GetClientRect(hwnd, &mut r);
-                FillRect(
-                    w as HDC,
-                    &r,
-                    if app.high_contrast {
-                        GetSysColorBrush(COLOR_WINDOW)
-                    } else {
-                        app.edit_brush
-                    },
-                );
+                if app.high_contrast {
+                    FillRect(w as HDC, &r, GetSysColorBrush(COLOR_WINDOW));
+                } else {
+                    main_style::fill(w as HDC, r, main_style::palette().bg_surface);
+                }
                 1
             }
             WM_CLOSE => {
@@ -5524,6 +5853,64 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                 if !app.exiting {
                     SetForegroundWindow(app.hwnd);
                     SetFocus(GetDlgItem(app.hwnd, SETTINGS as i32));
+                }
+                0
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                default_window_proc(app, hwnd, message, w, l)
+            }
+            _ => default_window_proc(app, hwnd, message, w, l),
+        }
+    }
+}
+unsafe extern "system" fn about_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if let Some(color) = native_control_color(message, w as HDC, l as HWND, true) {
+            return color;
+        }
+        if message == WM_NCCREATE {
+            let create = &*(l as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<App>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, message, w, l);
+        }
+        let Ok(mut app) = (*ptr).try_borrow_mut() else {
+            return DefWindowProcW(hwnd, message, w, l);
+        };
+        match message {
+            WM_SIZE => {
+                app.about_layout(hwnd);
+                0
+            }
+            WM_COMMAND => {
+                if (w & 0xffff) as u16 == ABOUT_CLOSE {
+                    app.close_about();
+                }
+                0
+            }
+            WM_ERASEBKGND => {
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+                if app.high_contrast {
+                    FillRect(w as HDC, &r, GetSysColorBrush(COLOR_WINDOW));
+                } else {
+                    main_style::fill(w as HDC, r, main_style::palette().bg_surface);
+                }
+                1
+            }
+            WM_CLOSE => {
+                app.close_about();
+                0
+            }
+            WM_DESTROY => {
+                app.about = null_mut();
+                EnableWindow(app.hwnd, 1);
+                if !app.exiting {
+                    SetForegroundWindow(app.hwnd);
+                    SetFocus(GetDlgItem(app.hwnd, ABOUT as i32));
                 }
                 0
             }

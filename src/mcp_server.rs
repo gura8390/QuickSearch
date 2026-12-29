@@ -19,7 +19,7 @@ use std::{
 
 const DEFAULT_PORT: u16 = 9317;
 const ENDPOINT_FILE: &str = "mcp-endpoint.json";
-const SETTINGS_KEYS: [&str; 14] = [
+const SETTINGS_KEYS: [&str; 16] = [
     "roots",
     "excluded",
     "include_hidden",
@@ -34,6 +34,8 @@ const SETTINGS_KEYS: [&str; 14] = [
     "ui_motion",
     "background_release_seconds",
     "tray_release_seconds",
+    "theme_mode",
+    "font_choice",
 ];
 
 struct ServerState {

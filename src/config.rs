@@ -12,6 +12,23 @@ pub enum DefaultSort {
     Natural,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontChoice {
+    #[default]
+    FzGwKai,
+    MicrosoftYaHei,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -29,6 +46,8 @@ pub struct AppConfig {
     pub ui_motion: bool,
     pub background_release_seconds: u64,
     pub tray_release_seconds: u64,
+    pub theme_mode: ThemeMode,
+    pub font_choice: FontChoice,
 }
 
 impl Default for AppConfig {
@@ -48,6 +67,8 @@ impl Default for AppConfig {
             ui_motion: true,
             background_release_seconds: 30,
             tray_release_seconds: 5,
+            theme_mode: ThemeMode::System,
+            font_choice: FontChoice::FzGwKai,
         }
     }
 }

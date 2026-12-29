@@ -370,6 +370,7 @@ struct Host {
     job: Handle,
     tray: NOTIFYICONDATAW,
     tray_ok: bool,
+    tray_v4: bool,
     taskbar_created: u32,
     brush: HBRUSH,
     font: HFONT,
@@ -400,13 +401,23 @@ impl Host {
             self.tray.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             self.tray.hWnd = self.hwnd;
             self.tray.uID = 1;
-            self.tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            self.tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
             self.tray.uCallbackMessage = TRAY;
             self.tray.hIcon = self.icon;
             for (out, c) in self.tray.szTip.iter_mut().zip(wide(PRODUCT)) {
                 *out = c;
             }
-            self.tray_ok = Shell_NotifyIconW(NIM_ADD, &self.tray) != 0;
+            self.tray_ok = Shell_NotifyIconW(NIM_ADD, &self.tray) != 0
+                || Shell_NotifyIconW(NIM_MODIFY, &self.tray) != 0;
+            self.tray_v4 = false;
+            if self.tray_ok {
+                let mut version: NOTIFYICONDATAW = zeroed();
+                version.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                version.hWnd = self.hwnd;
+                version.uID = 1;
+                version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                self.tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &version) != 0;
+            }
         }
     }
     fn set_phase(&mut self, phase: &str, reason: &str) {
@@ -1044,7 +1055,7 @@ impl Host {
         }
     }
 }
-unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
+unsafe fn show_tray_menu(hwnd: HWND, anchor: Option<POINT>) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, 1, wide("打开极搜").as_ptr());
@@ -1052,15 +1063,29 @@ unsafe fn show_tray_menu(hwnd: HWND) -> u32 {
         AppendMenuW(menu, MF_STRING, RECOVER, wide("诊断并恢复无响应").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 1010, wide("退出极搜").as_ptr());
-        let mut point: POINT = zeroed();
-        GetCursorPos(&mut point);
+        let point = anchor
+            .filter(|p| p.x != -1 || p.y != -1)
+            .unwrap_or_else(|| {
+                let mut p: POINT = zeroed();
+                GetCursorPos(&mut p);
+                p
+            });
+        // Win11 托盘菜单置顶 5 步：SetWindowPos(HWND_TOPMOST) -> SetForegroundWindow -> TrackPopupMenuEx -> DestroyMenu -> PostMessageW(WM_NULL)
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         SetForegroundWindow(hwnd);
-        let command = TrackPopupMenu(
+        let command = TrackPopupMenuEx(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             point.x,
             point.y,
-            0,
             hwnd,
             null(),
         );
@@ -1235,6 +1260,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             job,
             tray: zeroed(),
             tray_ok: false,
+            tray_v4: false,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             brush: CreateSolidBrush(0x00f0f5f5),
             font,
@@ -1260,7 +1286,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }));
         let raw = Box::into_raw(host);
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            WS_EX_CONTROLPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             wide(&class).as_ptr(),
             wide(PRODUCT).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1277,6 +1303,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
             drop(Box::from_raw(raw));
             bail!("无法创建极搜唤醒窗口");
         }
+        crate::main_style::set_active_theme((*raw).borrow().config.theme_mode);
+        crate::main_style::apply_window_chrome(hwnd, crate::main_style::high_contrast());
         {
             let mut host = (*raw).borrow_mut();
             host.add_tray();
@@ -1573,14 +1601,35 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             }
             quick_search::resume::RPC_MESSAGE => host.feed.on_request(),
             TRAY => {
-                match l as u32 {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
-                        host.wake(false)
-                    }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                let event = (l as u32) & 0xFFFF;
+                let v4 = host.tray_v4;
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK if !v4 => host.wake(false),
+                    NIN_SELECT | NIN_KEYSELECT => host.wake(false),
+                    WM_RBUTTONUP | WM_CONTEXTMENU if !v4 => {
                         host.menu_active = true;
                         drop(host);
-                        let command = show_tray_menu(hwnd);
+                        let command = show_tray_menu(hwnd, None);
+                        if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                            host.menu_active = false;
+                            match command as usize {
+                                1 => host.wake(false),
+                                SETTINGS => host.wake(true),
+                                RECOVER => host.start_recovery(),
+                                1010 => host.request_exit(),
+                                _ => {}
+                            }
+                        }
+                        return 0;
+                    }
+                    WM_CONTEXTMENU => {
+                        let anchor = Some(POINT {
+                            x: w as i16 as i32,
+                            y: (w >> 16) as i16 as i32,
+                        });
+                        host.menu_active = true;
+                        drop(host);
+                        let command = show_tray_menu(hwnd, anchor);
                         if let Ok(mut host) = (*ptr).try_borrow_mut() {
                             host.menu_active = false;
                             match command as usize {
