@@ -362,6 +362,7 @@ fn probe_response(hwnd: usize) -> ProbeResult {
 }
 struct Host {
     hwnd: HWND,
+    tray_menu_hwnd: HWND,
     dir: PathBuf,
     config: AppConfig,
     feed: HostFeed,
@@ -738,7 +739,8 @@ impl Host {
     unsafe fn sleep_window(&mut self) {
         unsafe {
             let session = read_session(&self.dir).unwrap_or_default();
-            if session.rect[2] > 300 && session.rect[3] > 200 {
+            let has_rect = session.rect[2] > 300 && session.rect[3] > 200;
+            if has_rect && (self.sleep_was_hidden || self.sleep_was_minimized) {
                 SetWindowPos(
                     self.hwnd,
                     null_mut(),
@@ -763,15 +765,38 @@ impl Host {
             if self.sleep_was_hidden {
                 ShowWindow(self.hwnd, SW_HIDE);
                 self.set_phase("asleep-tray", "托盘中仅保留轻量唤醒进程");
+            } else if self.sleep_was_minimized {
+                ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                self.set_phase("asleep-visible", "后台窗口仅保留唤醒入口");
             } else {
-                ShowWindow(
-                    self.hwnd,
-                    if self.sleep_was_minimized {
-                        SW_SHOWMINNOACTIVE
-                    } else {
-                        SW_SHOWNOACTIVATE
-                    },
-                );
+                // 休眠窗口必须静默置于当前前台窗口之后，严禁弹出覆盖用户正在使用的前台窗口。
+                let fg = GetForegroundWindow();
+                let insert_after = if !fg.is_null() && fg != self.hwnd {
+                    fg
+                } else {
+                    HWND_BOTTOM
+                };
+                if has_rect {
+                    SetWindowPos(
+                        self.hwnd,
+                        insert_after,
+                        session.rect[0],
+                        session.rect[1],
+                        session.rect[2],
+                        session.rect[3],
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                } else {
+                    SetWindowPos(
+                        self.hwnd,
+                        insert_after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
                 self.set_phase("asleep-visible", "后台窗口仅保留唤醒入口");
             }
         }
@@ -1252,6 +1277,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         );
         let host = Box::new(RefCell::new(Host {
             hwnd: null_mut(),
+            tray_menu_hwnd: null_mut(),
             dir,
             config,
             feed,
@@ -1286,7 +1312,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }));
         let raw = Box::into_raw(host);
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_CONTROLPARENT,
             wide(&class).as_ptr(),
             wide(PRODUCT).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1303,6 +1329,23 @@ pub fn run(dir: PathBuf) -> Result<()> {
             drop(Box::from_raw(raw));
             bail!("无法创建极搜唤醒窗口");
         }
+        // 专用于 Win11 托盘右键菜单置顶的 0x0 隐藏宿主窗口，与休眠展示窗口彻底解耦，
+        // 避免 WS_EX_TOPMOST 导致休眠窗口在后台弹出到前台。
+        let tray_menu_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            wide("STATIC").as_ptr(),
+            wide("").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        (*raw).borrow_mut().tray_menu_hwnd = tray_menu_hwnd;
         crate::main_style::set_active_theme((*raw).borrow().config.theme_mode);
         crate::main_style::apply_window_chrome(hwnd, crate::main_style::high_contrast());
         {
@@ -1607,9 +1650,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK if !v4 => host.wake(false),
                     NIN_SELECT | NIN_KEYSELECT => host.wake(false),
                     WM_RBUTTONUP | WM_CONTEXTMENU if !v4 => {
+                        let menu_owner = if !host.tray_menu_hwnd.is_null() {
+                            host.tray_menu_hwnd
+                        } else {
+                            hwnd
+                        };
                         host.menu_active = true;
                         drop(host);
-                        let command = show_tray_menu(hwnd, None);
+                        let command = show_tray_menu(menu_owner, None);
                         if let Ok(mut host) = (*ptr).try_borrow_mut() {
                             host.menu_active = false;
                             match command as usize {
@@ -1627,9 +1675,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                             x: w as i16 as i32,
                             y: (w >> 16) as i16 as i32,
                         });
+                        let menu_owner = if !host.tray_menu_hwnd.is_null() {
+                            host.tray_menu_hwnd
+                        } else {
+                            hwnd
+                        };
                         host.menu_active = true;
                         drop(host);
-                        let command = show_tray_menu(hwnd, anchor);
+                        let command = show_tray_menu(menu_owner, anchor);
                         if let Ok(mut host) = (*ptr).try_borrow_mut() {
                             host.menu_active = false;
                             match command as usize {
@@ -1674,6 +1727,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 if host.tray_ok {
                     Shell_NotifyIconW(NIM_DELETE, &host.tray);
                     host.tray_ok = false;
+                }
+                if !host.tray_menu_hwnd.is_null() {
+                    DestroyWindow(host.tray_menu_hwnd);
+                    host.tray_menu_hwnd = null_mut();
                 }
                 PostQuitMessage(0);
                 0
